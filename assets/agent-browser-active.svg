@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded browser badge -->
+  <rect x="4" y="6" width="56" height="52" rx="14" fill="url(#bg)"/>
+  <!-- Antenna -->
+  <line x1="32" y1="12" x2="32" y2="19" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="11" r="3" fill="#ffffff"/>
+  <!-- Robot visor / browser viewport -->
+  <rect x="13" y="20" width="38" height="24" rx="8" fill="#0f172a" fill-opacity="0.88"/>
+  <!-- Eyes -->
+  <circle cx="24" cy="32" r="4.2" fill="#38bdf8"/>
+  <circle cx="40" cy="32" r="4.2" fill="#2dd4bf"/>
+  <!-- Active green status dot -->
+  <circle cx="51" cy="50" r="9" fill="#0f172a"/>
+  <circle cx="51" cy="50" r="6.5" fill="#22c55e"/>
+</svg>

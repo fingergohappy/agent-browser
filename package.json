@@ -1,0 +1,13 @@
+{
+  "name": "agent-browser",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Lightweight Playwright CDP daemon, CLI, systemd user services, tray icon, and Agent Skill for shared persistent Chrome.",
+  "bin": {
+    "agent-browser": "./bin/agent-browser"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

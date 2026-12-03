@@ -1,0 +1,801 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { chromium } from 'playwright-core';
+import {
+  CACHE_DIR,
+  CDP_URL,
+  DEFAULT_ACTION_TIMEOUT,
+  DEFAULT_NAV_TIMEOUT,
+  SCREENSHOT_DIR,
+  SNAPSHOT_DIR,
+  SOCKET_PATH,
+  STATE_DIR,
+} from './config.mjs';
+
+const MAX_LOG_ENTRIES = 200;
+const startedAt = Date.now();
+
+let browser = null;
+let context = null;
+let server = null;
+let shuttingDown = false;
+let nextTabSeq = 1;
+
+/** @type {Map<string, import('playwright-core').Page>} */
+const tabById = new Map();
+/** @type {WeakMap<import('playwright-core').Page, string>} */
+const idByTab = new WeakMap();
+/** @type {WeakMap<import('playwright-core').Page, Array<object>>} */
+const consoleLogs = new WeakMap();
+/** @type {WeakMap<import('playwright-core').Page, Array<object>>} */
+const networkLogs = new WeakMap();
+/** @type {Map<string, string>} sessionName -> tabId */
+const sessions = new Map();
+
+function ensureDirs() {
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+  fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
+  fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+}
+
+function pushBounded(arr, item) {
+  arr.push(item);
+  if (arr.length > MAX_LOG_ENTRIES) {
+    arr.splice(0, arr.length - MAX_LOG_ENTRIES);
+  }
+}
+
+function registerPage(page) {
+  if (idByTab.has(page)) return idByTab.get(page);
+  const tabId = `t${nextTabSeq++}`;
+  tabById.set(tabId, page);
+  idByTab.set(page, tabId);
+
+  const cLogs = [];
+  const nLogs = [];
+  consoleLogs.set(page, cLogs);
+  networkLogs.set(page, nLogs);
+
+  page.on('console', (msg) => {
+    pushBounded(cLogs, {
+      ts: new Date().toISOString(),
+      type: msg.type(),
+      text: msg.text(),
+    });
+  });
+
+  page.on('pageerror', (err) => {
+    pushBounded(cLogs, {
+      ts: new Date().toISOString(),
+      type: 'pageerror',
+      text: err?.stack || err?.message || String(err),
+    });
+  });
+
+  page.on('response', (res) => {
+    const req = res.request();
+    pushBounded(nLogs, {
+      ts: new Date().toISOString(),
+      method: req.method(),
+      url: res.url(),
+      status: res.status(),
+      ok: res.ok(),
+      resourceType: req.resourceType(),
+    });
+  });
+
+  page.on('requestfailed', (req) => {
+    pushBounded(nLogs, {
+      ts: new Date().toISOString(),
+      method: req.method(),
+      url: req.url(),
+      status: 0,
+      ok: false,
+      resourceType: req.resourceType(),
+      error: req.failure()?.errorText || 'failed',
+    });
+  });
+
+  page.on('close', () => {
+    tabById.delete(tabId);
+    for (const [sess, boundId] of sessions.entries()) {
+      if (boundId === tabId) {
+        sessions.delete(sess);
+      }
+    }
+  });
+
+  return tabId;
+}
+
+function ownersOfTab(tabId) {
+  const owners = [];
+  for (const [sess, boundId] of sessions.entries()) {
+    if (boundId === tabId) owners.push(sess);
+  }
+  return owners;
+}
+
+function isTabOwned(tabId) {
+  for (const boundId of sessions.values()) {
+    if (boundId === tabId) return true;
+  }
+  return false;
+}
+
+async function listTabs() {
+  const result = [];
+  for (const [tabId, page] of tabById.entries()) {
+    if (page.isClosed()) {
+      tabById.delete(tabId);
+      continue;
+    }
+    let title = '';
+    try {
+      title = await page.title();
+    } catch {
+      title = '';
+    }
+    result.push({
+      tabId,
+      url: page.url(),
+      title,
+      owners: ownersOfTab(tabId),
+    });
+  }
+  return result;
+}
+
+async function resolvePageForSession(sessionName, explicitTabId, mode = 'read') {
+  if (explicitTabId) {
+    const p = tabById.get(explicitTabId);
+    if (!p || p.isClosed()) {
+      throw new Error(`Tab "${explicitTabId}" not found. Run "agent-browser tabs" to list open tabs.`);
+    }
+    return { tabId: explicitTabId, page: p };
+  }
+
+  const boundId = sessions.get(sessionName);
+  if (boundId) {
+    const p = tabById.get(boundId);
+    if (p && !p.isClosed()) {
+      return { tabId: boundId, page: p };
+    }
+    sessions.delete(sessionName);
+  }
+
+  // Unbound session
+  if (mode === 'open') {
+    // Claim an unbound about:blank tab if one exists; otherwise open a fresh tab
+    for (const [tabId, p] of tabById.entries()) {
+      if (!p.isClosed() && !isTabOwned(tabId) && p.url() === 'about:blank') {
+        sessions.set(sessionName, tabId);
+        return { tabId, page: p };
+      }
+    }
+    const page = await context.newPage();
+    const tabId = registerPage(page);
+    sessions.set(sessionName, tabId);
+    return { tabId, page };
+  }
+
+  // Read / interact mode for an unbound session:
+  // Prefer the most recently opened unbound tab (e.g., a page the user opened manually).
+  const unbound = [];
+  for (const [tabId, p] of tabById.entries()) {
+    if (!p.isClosed() && !isTabOwned(tabId)) {
+      unbound.push({ tabId, page: p });
+    }
+  }
+  if (unbound.length > 0) {
+    // Prefer a non-blank unbound tab if present, else the most recent unbound tab
+    const nonBlank = unbound.filter((x) => x.page.url() !== 'about:blank');
+    const chosen = nonBlank.length > 0 ? nonBlank[nonBlank.length - 1] : unbound[unbound.length - 1];
+    sessions.set(sessionName, chosen.tabId);
+    return chosen;
+  }
+
+  const tabs = await listTabs();
+  const summary = tabs.map((t) => `${t.tabId} [${t.owners.join(',') || '-'}] ${t.url}`).join('\n  ');
+  throw new Error(
+    `Session "${sessionName}" has no bound tab and all open tabs belong to other sessions.\n` +
+      `Run "agent-browser new-tab [url]" or "agent-browser select <tabId>".\n` +
+      (summary ? `Open tabs:\n  ${summary}` : 'No open tabs.')
+  );
+}
+
+function resolveLocator(page, target) {
+  if (!target || typeof target !== 'string') {
+    throw new Error('Target ref or selector is required.');
+  }
+  const trimmed = target.trim();
+  if (/^e\d+$/.test(trimmed)) {
+    return typeof page.getByRef === 'function'
+      ? page.getByRef(trimmed)
+      : page.locator(`aria-ref=${trimmed}`);
+  }
+  if (trimmed.startsWith('ref=')) {
+    const ref = trimmed.slice(4);
+    return typeof page.getByRef === 'function'
+      ? page.getByRef(ref)
+      : page.locator(`aria-ref=${ref}`);
+  }
+  return page.locator(trimmed);
+}
+
+async function captureAiSnapshot(page, { depth, timeout } = {}) {
+  const opts = { mode: 'ai' };
+  if (depth !== undefined && depth !== null) opts.depth = Number(depth);
+  if (timeout) opts.timeout = timeout;
+
+  if (typeof page.ariaSnapshot === 'function') {
+    return await page.ariaSnapshot(opts);
+  }
+  return await page.locator(':root').ariaSnapshot(opts);
+}
+
+function timestampSlug() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
+async function handleCommand(body) {
+  const { command, session = 'default', tab, args = {}, timeout } = body || {};
+  const actionTimeout = Number(timeout || DEFAULT_ACTION_TIMEOUT);
+  const navTimeout = Number(timeout || DEFAULT_NAV_TIMEOUT);
+
+  if (!browser || !context) {
+    throw new Error('Daemon is not connected to Chrome CDP.');
+  }
+
+  switch (command) {
+    case 'tabs': {
+      const tabs = await listTabs();
+      return { ok: true, session, currentTab: sessions.get(session) || null, tabs };
+    }
+
+    case 'new-tab': {
+      const page = await context.newPage();
+      const tabId = registerPage(page);
+      sessions.set(session, tabId);
+      if (args.url) {
+        await page.goto(args.url, {
+          waitUntil: args.wait || 'domcontentloaded',
+          timeout: navTimeout,
+        });
+      }
+      const title = await page.title().catch(() => '');
+      return { ok: true, session, tabId, url: page.url(), title };
+    }
+
+    case 'select': {
+      const targetTabId = args.targetTabId;
+      const p = tabById.get(targetTabId);
+      if (!p || p.isClosed()) {
+        throw new Error(`Tab "${targetTabId}" not found.`);
+      }
+      sessions.set(session, targetTabId);
+      if (args.focus) {
+        await p.bringToFront();
+      }
+      const title = await p.title().catch(() => '');
+      return { ok: true, session, tabId: targetTabId, url: p.url(), title };
+    }
+
+    case 'focus': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await page.bringToFront();
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'close': {
+      const targetTabId = args.targetTabId || tab || sessions.get(session);
+      if (!targetTabId) {
+        return { ok: true, session, closed: null, message: `Session "${session}" has no bound tab.` };
+      }
+      const p = tabById.get(targetTabId);
+      if (!p || p.isClosed()) {
+        sessions.delete(session);
+        tabById.delete(targetTabId);
+        return { ok: true, session, closed: targetTabId, message: 'Tab was already closed.' };
+      }
+      const url = p.url();
+      await p.close();
+      tabById.delete(targetTabId);
+      if (sessions.get(session) === targetTabId) {
+        sessions.delete(session);
+      }
+      return { ok: true, session, closed: targetTabId, url };
+    }
+
+    case 'open': {
+      if (!args.url) throw new Error('open requires a URL.');
+      const { tabId, page } = await resolvePageForSession(session, tab, 'open');
+      await page.goto(args.url, {
+        waitUntil: args.wait || 'domcontentloaded',
+        timeout: navTimeout,
+      });
+      const title = await page.title().catch(() => '');
+      return { ok: true, session, tabId, url: page.url(), title };
+    }
+
+    case 'back': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await page.goBack({ waitUntil: args.wait || 'domcontentloaded', timeout: navTimeout });
+      return { ok: true, session, tabId, url: page.url(), title: await page.title().catch(() => '') };
+    }
+
+    case 'forward': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await page.goForward({ waitUntil: args.wait || 'domcontentloaded', timeout: navTimeout });
+      return { ok: true, session, tabId, url: page.url(), title: await page.title().catch(() => '') };
+    }
+
+    case 'reload': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await page.reload({ waitUntil: args.wait || 'domcontentloaded', timeout: navTimeout });
+      return { ok: true, session, tabId, url: page.url(), title: await page.title().catch(() => '') };
+    }
+
+    case 'url': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'title': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      return { ok: true, session, tabId, url: page.url(), title: await page.title() };
+    }
+
+    case 'snapshot': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const snap = await captureAiSnapshot(page, { depth: args.depth, timeout: actionTimeout });
+      const title = await page.title().catch(() => '');
+      const maxChars = Number(args.maxChars || 30000);
+
+      if (args.out) {
+        const outPath = path.resolve(args.out);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, snap, 'utf8');
+        return {
+          ok: true,
+          session,
+          tabId,
+          url: page.url(),
+          title,
+          file: outPath,
+          totalChars: snap.length,
+          truncated: false,
+        };
+      }
+
+      if (snap.length > maxChars) {
+        const file = path.join(SNAPSHOT_DIR, `${tabId}-${timestampSlug()}.yaml`);
+        fs.writeFileSync(file, snap, 'utf8');
+        return {
+          ok: true,
+          session,
+          tabId,
+          url: page.url(),
+          title,
+          truncated: true,
+          file,
+          totalChars: snap.length,
+          snapshot: snap.slice(0, maxChars),
+        };
+      }
+
+      return {
+        ok: true,
+        session,
+        tabId,
+        url: page.url(),
+        title,
+        truncated: false,
+        totalChars: snap.length,
+        snapshot: snap,
+      };
+    }
+
+    case 'find': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      if (!args.query) throw new Error('find requires a query.');
+      const snap = await captureAiSnapshot(page, { timeout: actionTimeout });
+      const lines = snap.split('\n');
+      const ctx = Number(args.context ?? 2);
+      const max = Number(args.max ?? 30);
+
+      let matcher;
+      if (args.regex) {
+        const re = new RegExp(args.query, 'i');
+        matcher = (line) => re.test(line);
+      } else {
+        const needle = String(args.query).toLowerCase();
+        matcher = (line) => line.toLowerCase().includes(needle);
+      }
+
+      const matched = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (matcher(lines[i])) matched.push(i);
+      }
+
+      const windows = [];
+      for (const idx of matched.slice(0, max)) {
+        const start = Math.max(0, idx - ctx);
+        const end = Math.min(lines.length - 1, idx + ctx);
+        const block = [];
+        for (let j = start; j <= end; j++) {
+          const mark = j === idx ? '>' : ' ';
+          block.push(`${mark}${j + 1}: ${lines[j]}`);
+        }
+        windows.push(block.join('\n'));
+      }
+
+      return {
+        ok: true,
+        session,
+        tabId,
+        url: page.url(),
+        totalMatches: matched.length,
+        shownMatches: windows.length,
+        matches: windows,
+      };
+    }
+
+    case 'text': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const text = args.target
+        ? await resolveLocator(page, args.target).innerText({ timeout: actionTimeout })
+        : await page.locator('body').innerText({ timeout: actionTimeout });
+      return { ok: true, session, tabId, url: page.url(), text };
+    }
+
+    case 'screenshot': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const outPath = args.out
+        ? path.resolve(args.out)
+        : path.join(SCREENSHOT_DIR, `${tabId}-${timestampSlug()}.png`);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      if (args.target) {
+        await resolveLocator(page, args.target).screenshot({ path: outPath, timeout: actionTimeout });
+      } else {
+        await page.screenshot({
+          path: outPath,
+          fullPage: Boolean(args.fullPage),
+          timeout: actionTimeout,
+        });
+      }
+      return { ok: true, session, tabId, url: page.url(), path: outPath };
+    }
+
+    case 'click': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const loc = resolveLocator(page, args.target);
+      const opts = {
+        timeout: actionTimeout,
+        force: Boolean(args.force),
+        button: args.button || 'left',
+      };
+      if (args.dblclick) {
+        await loc.dblclick(opts);
+      } else {
+        await loc.click(opts);
+      }
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'fill': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await resolveLocator(page, args.target).fill(String(args.value ?? ''), { timeout: actionTimeout });
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'type': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const loc = resolveLocator(page, args.target);
+      await loc.click({ timeout: actionTimeout });
+      await loc.pressSequentially(String(args.text ?? ''), {
+        delay: Number(args.delay || 20),
+        timeout: actionTimeout,
+      });
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'press': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      if (!args.key) throw new Error('press requires a key.');
+      if (args.target) {
+        await resolveLocator(page, args.target).press(args.key, { timeout: actionTimeout });
+      } else {
+        await page.keyboard.press(args.key);
+      }
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'hover': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await resolveLocator(page, args.target).hover({ timeout: actionTimeout });
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'check': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await resolveLocator(page, args.target).check({ timeout: actionTimeout });
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'uncheck': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      await resolveLocator(page, args.target).uncheck({ timeout: actionTimeout });
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'select-option': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const selected = await resolveLocator(page, args.target).selectOption(args.values || [], {
+        timeout: actionTimeout,
+      });
+      return { ok: true, session, tabId, url: page.url(), selected };
+    }
+
+    case 'upload': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const files = (args.files || []).map((f) => path.resolve(f));
+      await resolveLocator(page, args.target).setInputFiles(files, { timeout: actionTimeout });
+      return { ok: true, session, tabId, url: page.url(), files };
+    }
+
+    case 'scroll': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const dir = args.direction || 'down';
+      const amount = Number(args.amount || 600);
+      if (args.target) {
+        await resolveLocator(page, args.target).scrollIntoViewIfNeeded({ timeout: actionTimeout });
+      } else {
+        await page.evaluate(
+          ({ dir: d, amount: a }) => {
+            if (d === 'top') window.scrollTo(0, 0);
+            else if (d === 'bottom') window.scrollTo(0, document.body.scrollHeight);
+            else if (d === 'up') window.scrollBy(0, -a);
+            else if (d === 'down') window.scrollBy(0, a);
+            else if (d === 'left') window.scrollBy(-a, 0);
+            else if (d === 'right') window.scrollBy(a, 0);
+            else throw new Error(`Unknown scroll direction: ${d}`);
+          },
+          { dir, amount }
+        );
+      }
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'wait': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      if (args.url) {
+        await page.waitForURL(args.url, { timeout: navTimeout });
+      } else if (args.text) {
+        await page.getByText(args.text).first().waitFor({
+          state: args.state || 'visible',
+          timeout: actionTimeout,
+        });
+      } else if (args.target) {
+        await resolveLocator(page, args.target).waitFor({
+          state: args.state || 'visible',
+          timeout: actionTimeout,
+        });
+      } else if (args.ms !== undefined) {
+        await page.waitForTimeout(Number(args.ms));
+      } else {
+        throw new Error('wait requires a target, --text, --url, or milliseconds.');
+      }
+      return { ok: true, session, tabId, url: page.url() };
+    }
+
+    case 'eval': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      if (!args.expression) throw new Error('eval requires a JS expression.');
+      const expr = String(args.expression);
+      const value = await page.evaluate((code) => {
+        const evaluated = (0, eval)(`(${code})`);
+        return typeof evaluated === 'function' ? evaluated() : evaluated;
+      }, expr);
+      return { ok: true, session, tabId, url: page.url(), value };
+    }
+
+    case 'console': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const logs = consoleLogs.get(page) || [];
+      let items = logs.slice();
+      if (args.level && args.level !== 'all') {
+        if (args.level === 'error') {
+          items = items.filter((l) => l.type === 'error' || l.type === 'pageerror');
+        } else if (args.level === 'warning') {
+          items = items.filter((l) => l.type === 'warning' || l.type === 'error' || l.type === 'pageerror');
+        }
+      }
+      const limit = Number(args.limit || 50);
+      items = items.slice(-limit);
+      if (args.clear) logs.length = 0;
+      return { ok: true, session, tabId, url: page.url(), entries: items };
+    }
+
+    case 'network': {
+      const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const logs = networkLogs.get(page) || [];
+      let items = logs.slice();
+      if (args.failed) {
+        items = items.filter((l) => !l.ok || l.status >= 400);
+      }
+      const limit = Number(args.limit || 50);
+      items = items.slice(-limit);
+      if (args.clear) logs.length = 0;
+      return { ok: true, session, tabId, url: page.url(), entries: items };
+    }
+
+    default:
+      throw new Error(`Unknown command: ${command}`);
+  }
+}
+
+async function waitForCdp(maxSeconds = 25) {
+  const deadline = Date.now() + maxSeconds * 1000;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${CDP_URL}/json/version`, { signal: AbortSignal.timeout(1000) });
+      if (res.ok) return await res.json();
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`Chrome CDP not ready at ${CDP_URL} after ${maxSeconds}s: ${lastErr?.message || 'timeout'}`);
+}
+
+function probeExistingSocket(sockPath) {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(sockPath)) return resolve(false);
+    const req = http.request({ socketPath: sockPath, path: '/health', method: 'GET', timeout: 800 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(new Error(`Invalid JSON body: ${err.message}`));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function shutdown(signal, exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[agent-browser-daemon] shutting down (${signal})...`);
+
+  if (server) {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+  try {
+    if (fs.existsSync(SOCKET_PATH)) fs.unlinkSync(SOCKET_PATH);
+  } catch {
+    // ignore
+  }
+  // CRITICAL: Only call browser.close() (disconnects CDP WebSocket without killing external Chrome).
+  // NEVER call context.close().
+  try {
+    if (browser) await browser.close();
+  } catch {
+    // ignore
+  }
+  process.exit(exitCode);
+}
+
+async function main() {
+  ensureDirs();
+
+  if (await probeExistingSocket(SOCKET_PATH)) {
+    console.error(`[agent-browser-daemon] Another daemon is already listening on ${SOCKET_PATH}`);
+    process.exit(1);
+  }
+  try {
+    if (fs.existsSync(SOCKET_PATH)) fs.unlinkSync(SOCKET_PATH);
+  } catch {
+    // ignore
+  }
+
+  console.log(`[agent-browser-daemon] waiting for Chrome CDP at ${CDP_URL}...`);
+  const versionInfo = await waitForCdp(25);
+  console.log(`[agent-browser-daemon] CDP ready: ${versionInfo.Browser || 'Chrome'}`);
+
+  browser = await chromium.connectOverCDP(CDP_URL);
+  context = browser.contexts()[0];
+  if (!context) {
+    throw new Error('Connected to Chrome CDP, but no default browser context was found.');
+  }
+
+  for (const p of context.pages()) {
+    registerPage(p);
+  }
+  context.on('page', (p) => {
+    registerPage(p);
+  });
+
+  browser.on('disconnected', () => {
+    browser = null;
+    context = null;
+    if (!shuttingDown) {
+      console.error('[agent-browser-daemon] Chrome CDP disconnected.');
+      shutdown('cdp-disconnected', 1);
+    }
+  });
+
+  server = http.createServer(async (req, res) => {
+    try {
+      if (req.method === 'GET' && req.url === '/health') {
+        const liveTabs = [...tabById.values()].filter((p) => !p.isClosed()).length;
+        return sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          cdpUrl: CDP_URL,
+          connected: Boolean(browser && context),
+          tabsCount: liveTabs,
+          sessionsCount: sessions.size,
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        });
+      }
+
+      if (req.method === 'POST' && req.url === '/cmd') {
+        const body = await readJsonBody(req);
+        const result = await handleCommand(body);
+        return sendJson(res, 200, result);
+      }
+
+      return sendJson(res, 404, { ok: false, error: 'Not found' });
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(SOCKET_PATH, () => resolve());
+  });
+  fs.chmodSync(SOCKET_PATH, 0o600);
+  console.log(`[agent-browser-daemon] listening on ${SOCKET_PATH} (tabs: ${tabById.size})`);
+
+  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+  process.on('SIGINT', () => shutdown('SIGINT', 0));
+}
+
+main().catch((err) => {
+  console.error(`[agent-browser-daemon] fatal: ${err?.stack || err?.message || err}`);
+  process.exit(1);
+});

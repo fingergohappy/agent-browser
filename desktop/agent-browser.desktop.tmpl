@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Browser
+GenericName=Agent Browser Service
+Comment=启动或关闭 Agent 专用浏览器服务 (Chrome + Playwright Daemon)
+Exec=@BIN_WRAPPER@ toggle
+Icon=agent-browser
+Terminal=false
+Categories=Utility;Network;
+Actions=start;stop;restart-daemon;chrome-only;
+
+[Desktop Action start]
+Name=启动服务 (Chrome + Daemon)
+Exec=@BIN_WRAPPER@ start --notify
+
+[Desktop Action stop]
+Name=停止服务
+Exec=@BIN_WRAPPER@ stop --notify
+
+[Desktop Action restart-daemon]
+Name=重启 Daemon (保留登录态)
+Exec=@BIN_WRAPPER@ restart-daemon --notify
+
+[Desktop Action chrome-only]
+Name=仅启动 Chrome (手动登录)
+Exec=@BIN_WRAPPER@ chrome --notify

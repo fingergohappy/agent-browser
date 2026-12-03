@@ -1,0 +1,13 @@
+[Unit]
+Description=Agent Browser Playwright CDP Daemon
+BindsTo=agent-browser-chrome.service
+Requires=agent-browser-chrome.service
+After=agent-browser-chrome.service
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=@NODE_BIN@ @PROJECT_DIR@/src/daemon.mjs
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
