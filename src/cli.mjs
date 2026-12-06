@@ -1,13 +1,23 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   CDP_HOST,
   CDP_PORT,
   CDP_URL,
   CHROME_HEADLESS,
   CONFIG_FILE,
+  IS_HTTP_REMOTE,
   IS_REMOTE_MODE,
   MODE,
   PROFILE_DIR,
+  REMOTE_TOKEN_FILE,
+  REMOTE_TRANSPORT,
+  REMOTE_URL,
+  RPC_ENABLED,
+  RPC_PORT,
+  RPC_TOKEN_FILE,
+  SCREENSHOT_DIR,
+  SNAPSHOT_DIR,
   SOCKET_PATH,
   TOKEN_FILE,
   TUNNEL_HOST,
@@ -15,10 +25,15 @@ import {
   TUNNEL_REMOTE_PORT,
   VIEWER_ENABLED,
   VIEWER_PORT,
+  ensureRpcToken,
   ensureViewerToken,
+  getRemoteToken,
+  getRpcToken,
   getViewerToken,
+  resolveRpcBindHosts,
   resolveSessionName,
   resolveViewerBindHosts,
+  rotateRpcToken,
   rotateViewerToken,
 } from './config.mjs';
 import {
@@ -28,6 +43,7 @@ import {
   isAnyServiceActive,
   isCdpReady,
   notify,
+  requestRemoteHttp,
   restartDaemon,
   restartTunnel,
   sendCommand,
@@ -35,6 +51,35 @@ import {
   startService,
   stopServices,
 } from './client.mjs';
+
+const MAX_REMOTE_UPLOAD_BYTES = 45 * 1024 * 1024; // 45 MiB raw (~60 MiB base64)
+
+function timestampSlug() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
+function guessMimeType(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  switch (ext) {
+    case '.png': return 'image/png';
+    case '.jpg':
+    case '.jpeg': return 'image/jpeg';
+    case '.gif': return 'image/gif';
+    case '.webp': return 'image/webp';
+    case '.svg': return 'image/svg+xml';
+    case '.pdf': return 'application/pdf';
+    case '.txt':
+    case '.log':
+    case '.md': return 'text/plain; charset=utf-8';
+    case '.csv': return 'text/csv; charset=utf-8';
+    case '.json': return 'application/json';
+    case '.html':
+    case '.htm': return 'text/html; charset=utf-8';
+    case '.xml': return 'application/xml';
+    case '.zip': return 'application/zip';
+    default: return 'application/octet-stream';
+  }
+}
 
 const VALUE_FLAGS = new Set([
   '--session',
@@ -144,7 +189,9 @@ Service commands (managed via systemd --user on Linux, launchd on macOS):
   restart-tunnel         Restart SSH tunnel only (remote mode on Linux)
   chrome                 Start local Chrome only (local mode)
   toggle                 Toggle service on/off (with desktop notification)
-  status                 Show mode, Chrome/Tunnel, Daemon, Viewer, CDP, and tab status
+  status                 Show mode, Chrome/Tunnel, Daemon, RPC, Viewer, CDP, and tab status
+  rpc [--token] [--rotate-token]
+                         Show HTTP JSON-RPC server URLs / auth token / rotate token
   viewer [--print-url] [--token] [--rotate-token]
                          Show optional remote viewer URLs / auth token / rotate token
   logs [chrome|tunnel|daemon|tray]  Follow service logs
@@ -191,6 +238,50 @@ function output(flags, data, formatter) {
 }
 
 async function cmdStatus(flags) {
+  if (IS_HTTP_REMOTE) {
+    let health = null;
+    let healthError = null;
+    try {
+      health = await requestRemoteHttp('GET', '/health', null, 2500);
+    } catch (err) {
+      healthError = err?.message || String(err);
+    }
+    const tokenConfigured = Boolean(getRemoteToken());
+    const info = {
+      ok: true,
+      manager: 'none (remote-http)',
+      mode: MODE,
+      transport: REMOTE_TRANSPORT,
+      configFile: CONFIG_FILE,
+      remoteUrl: REMOTE_URL,
+      remoteTokenFile: REMOTE_TOKEN_FILE,
+      tokenConfigured,
+      reachable: Boolean(health && health.ok),
+      error: healthError,
+      daemon: health || null,
+      viewer: health?.viewer || { enabled: false },
+    };
+
+    return output(flags, info, () => {
+      console.log(`mode:    remote-http (${REMOTE_URL})`);
+      console.log(`auth:    ${tokenConfigured ? `token configured (${REMOTE_TOKEN_FILE})` : `NOT configured (${REMOTE_TOKEN_FILE})`}`);
+      if (health && health.ok) {
+        const hostTag = health.hostname ? ` on ${health.hostname}` : '';
+        console.log(
+          `Daemon:  reachable${hostTag} (pid ${health.pid}, tabs: ${health.tabsCount}, sessions: ${health.sessionsCount}, uptime: ${health.uptimeSec}s)`
+        );
+        console.log(`CDP:     ${health.connected ? 'ready' : 'disconnected'} (remote: ${health.cdpUrl})`);
+        if (health.viewer?.enabled) {
+          console.log(`Viewer:  listening (${health.viewer.clientsCount} clients) — ${(health.viewer.urls || []).join(', ')}`);
+        } else {
+          console.log('Viewer:  disabled (optional)');
+        }
+      } else {
+        console.log(`Daemon:  unreachable (${healthError || 'no response'})`);
+      }
+    });
+  }
+
   const states = getServiceStates();
   const cdp = await isCdpReady(800);
   const health = await getHealth(800);
@@ -199,6 +290,7 @@ async function cmdStatus(flags) {
     ok: true,
     manager: states.manager,
     mode: MODE,
+    transport: REMOTE_TRANSPORT,
     headless: CHROME_HEADLESS,
     profile: PROFILE_DIR,
     configFile: CONFIG_FILE,
@@ -222,6 +314,12 @@ async function cmdStatus(flags) {
     cdpReady: Boolean(cdp),
     browser: cdp?.Browser || null,
     daemon: health || null,
+    rpc: health?.rpc || {
+      enabled: RPC_ENABLED,
+      port: RPC_PORT,
+      hosts: resolveRpcBindHosts(),
+      tokenFile: RPC_TOKEN_FILE,
+    },
     viewer: health?.viewer || {
       enabled: VIEWER_ENABLED,
       port: VIEWER_PORT,
@@ -250,6 +348,15 @@ async function cmdStatus(flags) {
       `Daemon:  ${states.daemon}` +
         (health ? ` (pid ${health.pid}, tabs: ${health.tabsCount}, sessions: ${health.sessionsCount})` : '')
     );
+    if (info.rpc?.enabled) {
+      const rUrls = info.rpc.urls || (info.rpc.hosts || []).map((h) => `http://${h}:${info.rpc.port}`);
+      const rLive = health?.rpc?.enabled
+        ? `listening (requests: ${health.rpc.requestsCount ?? 0}, recent clients: ${health.rpc.recentClientsCount ?? 0})`
+        : 'configured (daemon stopped)';
+      console.log(`RPC:     ${rLive} — ${rUrls.join(', ')}`);
+    } else {
+      console.log('RPC:     disabled');
+    }
     if (info.viewer?.enabled) {
       const urls = info.viewer.urls || (info.viewer.hosts || []).map((h) => `http://${h}:${info.viewer.port}/`);
       const live = health?.viewer?.enabled ? `listening (${health.viewer.clientsCount} clients)` : 'configured (daemon stopped)';
@@ -259,6 +366,66 @@ async function cmdStatus(flags) {
       console.log('Viewer:  disabled (optional)');
     }
     console.log(`Tray:    ${states.tray}`);
+  });
+}
+
+async function cmdRpc(flags) {
+  if (flags['rotate-token']) {
+    const newToken = rotateRpcToken();
+    const out = {
+      ok: true,
+      rotated: true,
+      tokenFile: RPC_TOKEN_FILE,
+      ...(flags.token ? { token: newToken } : {}),
+    };
+    return output(flags, out, () => {
+      console.log(`Rotated RPC token at ${RPC_TOKEN_FILE}`);
+      if (flags.token) console.log(newToken);
+      console.log('Run "agent-browser restart-daemon" and copy the new token to remote clients.');
+    });
+  }
+
+  const health = await getHealth(1000);
+  const token = flags.token ? ensureRpcToken() : getRpcToken();
+  const hosts = health?.rpc?.hosts || resolveRpcBindHosts();
+  const port = health?.rpc?.port || RPC_PORT;
+  const urls = health?.rpc?.urls || hosts.map((h) => `http://${h}:${port}`);
+  const preferredUrl = urls.find((u) => !u.includes('127.0.0.1') && !u.includes('::1')) || urls[0] || `http://127.0.0.1:${port}`;
+
+  if (flags.token && !flags.json) {
+    console.log(token);
+    return;
+  }
+
+  const data = {
+    ok: true,
+    enabled: RPC_ENABLED,
+    running: Boolean(health?.rpc?.enabled),
+    port,
+    hosts,
+    urls,
+    preferredUrl,
+    tokenFile: RPC_TOKEN_FILE,
+    tokenConfigured: Boolean(token),
+    requestsCount: health?.rpc?.requestsCount ?? 0,
+    recentClientsCount: health?.rpc?.recentClientsCount ?? 0,
+    lastRemoteIp: health?.rpc?.lastRemoteIp ?? null,
+    lastRequestAt: health?.rpc?.lastRequestAt ?? null,
+    ...(flags.token ? { token } : {}),
+  };
+
+  output(flags, data, () => {
+    console.log(`RPC:       ${data.running ? 'listening' : 'not running'} (enabled=${data.enabled})`);
+    for (const u of urls) {
+      console.log(`URL:       ${u}`);
+    }
+    console.log(`Token:     ${RPC_TOKEN_FILE}${data.tokenConfigured ? '' : ' (will be generated on start)'}`);
+    if (data.running) {
+      console.log(
+        `Activity:  requests=${data.requestsCount}, recentClients=${data.recentClientsCount}` +
+          (data.lastRemoteIp ? `, lastIp=${data.lastRemoteIp}` : '')
+      );
+    }
   });
 }
 
@@ -420,6 +587,8 @@ export async function run(argv) {
   switch (cmd) {
     case 'status':
       return await cmdStatus(flags);
+    case 'rpc':
+      return await cmdRpc(flags);
     case 'viewer':
       return await cmdViewer(flags);
     case 'start':
@@ -534,14 +703,55 @@ export async function run(argv) {
     }
 
     case 'snapshot': {
-      const data = await sendCommand('snapshot', {
+      const maxChars = Number(flags['max-chars'] !== undefined ? flags['max-chars'] : 30000);
+      let data = await sendCommand('snapshot', {
         ...common,
-        args: {
-          depth: flags.depth !== undefined ? Number(flags.depth) : undefined,
-          out: flags.out,
-          maxChars: flags['max-chars'] !== undefined ? Number(flags['max-chars']) : undefined,
-        },
+        args: IS_HTTP_REMOTE
+          ? {
+              depth: flags.depth !== undefined ? Number(flags.depth) : undefined,
+              inline: true,
+            }
+          : {
+              depth: flags.depth !== undefined ? Number(flags.depth) : undefined,
+              out: flags.out,
+              maxChars,
+            },
       });
+
+      if (IS_HTTP_REMOTE && typeof data.snapshot === 'string') {
+        const snap = data.snapshot;
+        if (flags.out) {
+          const outPath = path.resolve(flags.out);
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, snap, 'utf8');
+          data = {
+            ok: true,
+            session: data.session,
+            tabId: data.tabId,
+            url: data.url,
+            title: data.title,
+            file: outPath,
+            totalChars: snap.length,
+            truncated: false,
+          };
+        } else if (snap.length > maxChars) {
+          fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
+          const file = path.join(SNAPSHOT_DIR, `${data.tabId}-${timestampSlug()}.yaml`);
+          fs.writeFileSync(file, snap, 'utf8');
+          data = {
+            ok: true,
+            session: data.session,
+            tabId: data.tabId,
+            url: data.url,
+            title: data.title,
+            truncated: true,
+            file,
+            totalChars: snap.length,
+            snapshot: snap.slice(0, maxChars),
+          };
+        }
+      }
+
       return output(flags, data, (d) => {
         console.log(`# ${d.tabId} | ${d.url}${d.title ? ` | ${d.title}` : ''}`);
         if (d.file && !d.snapshot) {
@@ -582,10 +792,42 @@ export async function run(argv) {
     }
 
     case 'screenshot': {
+      const requestedOut = rest[0] || flags.out;
+      if (IS_HTTP_REMOTE) {
+        const isJpeg = /\.(jpe?g)$/i.test(requestedOut || '');
+        const imgType = isJpeg ? 'jpeg' : 'png';
+        const raw = await sendCommand('screenshot', {
+          ...common,
+          args: {
+            fullPage: Boolean(flags['full-page']),
+            target: flags.target,
+            returnBase64: true,
+            type: imgType,
+          },
+        });
+        if (!raw.dataBase64) {
+          throw new Error('Remote daemon did not return screenshot image data.');
+        }
+        const ext = imgType === 'jpeg' ? 'jpg' : 'png';
+        const outPath = requestedOut
+          ? path.resolve(requestedOut)
+          : path.join(SCREENSHOT_DIR, `${raw.tabId}-${timestampSlug()}.${ext}`);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, Buffer.from(raw.dataBase64, 'base64'));
+        const cleaned = {
+          ok: true,
+          session: raw.session,
+          tabId: raw.tabId,
+          url: raw.url,
+          path: outPath,
+        };
+        return output(flags, cleaned, (d) => console.log(d.path));
+      }
+
       const data = await sendCommand('screenshot', {
         ...common,
         args: {
-          out: rest[0] || flags.out,
+          out: requestedOut,
           fullPage: Boolean(flags['full-page']),
           target: flags.target,
         },
@@ -657,6 +899,29 @@ export async function run(argv) {
 
     case 'upload': {
       if (rest.length < 2) throw new Error('Usage: agent-browser upload <target> <filePath...>');
+      if (IS_HTTP_REMOTE) {
+        let totalBytes = 0;
+        const filePayloads = rest.slice(1).map((f) => {
+          const abs = path.resolve(f);
+          const buf = fs.readFileSync(abs);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_REMOTE_UPLOAD_BYTES) {
+            throw new Error(
+              `Upload payload exceeds ${Math.round(MAX_REMOTE_UPLOAD_BYTES / (1024 * 1024))} MiB limit.`
+            );
+          }
+          return {
+            name: path.basename(abs),
+            mimeType: guessMimeType(abs),
+            dataBase64: buf.toString('base64'),
+          };
+        });
+        const data = await sendCommand('upload', {
+          ...common,
+          args: { target: rest[0], filePayloads },
+        });
+        return output(flags, data, (d) => console.log(`uploaded ${d.files.join(', ')} (${d.tabId})`));
+      }
       const data = await sendCommand('upload', {
         ...common,
         args: { target: rest[0], files: rest.slice(1) },

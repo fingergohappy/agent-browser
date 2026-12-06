@@ -9,21 +9,32 @@ import {
   defaultHeadlessForPlatform,
   detectLanIpv4s,
   detectTailscaleIpv4s,
+  ensureRpcToken,
   ensureViewerToken,
+  getRemoteToken,
   isPrivateLanIpv4,
   isTailscaleIpv4,
   loadUserConfig,
   resolveChromeBinary,
   resolveMode,
+  resolveRemoteTransport,
+  resolveRpcBindHosts,
   resolveViewerBindHosts,
+  rotateRpcToken,
   rotateViewerToken,
 } from '../src/config.mjs';
 
-test('mode, headless platform defaults, and SSH tunnel arg builder', () => {
-  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: '' }), 'local');
-  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: 'mbp' }), 'remote');
+test('mode, remote transport, headless platform defaults, and SSH tunnel arg builder', () => {
+  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: '', remoteUrl: '' }), 'local');
+  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: 'mbp', remoteUrl: '' }), 'remote');
+  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: '', remoteUrl: 'http://100.109.186.41:9230' }), 'remote');
   assert.equal(resolveMode({ envMode: 'local', configMode: 'remote', tunnelHost: 'mbp' }), 'local');
   assert.equal(resolveMode({ envMode: '', configMode: 'remote', tunnelHost: '' }), 'remote');
+
+  assert.equal(resolveRemoteTransport({ mode: 'local', remoteUrl: 'http://100.109.186.41:9230', tunnelHost: '' }), 'local');
+  assert.equal(resolveRemoteTransport({ mode: 'remote', remoteUrl: 'http://100.109.186.41:9230', tunnelHost: '' }), 'http');
+  assert.equal(resolveRemoteTransport({ mode: 'remote', remoteUrl: 'http://100.109.186.41:9230', tunnelHost: 'mbp' }), 'http');
+  assert.equal(resolveRemoteTransport({ mode: 'remote', remoteUrl: '', tunnelHost: 'mbp' }), 'ssh');
 
   assert.equal(defaultHeadlessForPlatform('darwin'), false);
   assert.equal(defaultHeadlessForPlatform('linux'), true);
@@ -95,6 +106,38 @@ test('resolveViewerBindHosts handles auto, lan, localhost, explicit, and filters
     utun1500: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
   };
   assert.deepEqual(resolveViewerBindHosts('auto', macIfaces), ['127.0.0.1', '100.109.186.41']);
+  assert.deepEqual(resolveRpcBindHosts('auto', macIfaces), ['127.0.0.1', '100.109.186.41']);
+  assert.deepEqual(resolveRpcBindHosts('localhost', macIfaces), ['127.0.0.1']);
+});
+
+test('RPC token generation, persistence, rotation, remote fallback, and 0600 permissions', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-rpc-tok-'));
+  try {
+    const tokFile = path.join(tmpDir, 'rpc-token');
+    const t1 = ensureRpcToken({ envToken: '', userConfig: {}, tokenFile: tokFile });
+    assert.ok(t1.length >= 24);
+    const mode = fs.statSync(tokFile).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    assert.equal(
+      getRemoteToken({ envToken: '', rpcEnvToken: '', userConfig: {}, tokenFile: tokFile }),
+      t1
+    );
+    assert.equal(
+      getRemoteToken({ envToken: 'override-env', rpcEnvToken: '', userConfig: { remoteToken: 'cfg' }, tokenFile: tokFile }),
+      'override-env'
+    );
+    assert.equal(
+      getRemoteToken({ envToken: '', rpcEnvToken: '', userConfig: { remoteToken: 'cfg-remote' }, tokenFile: tokFile }),
+      'cfg-remote'
+    );
+
+    const t2 = rotateRpcToken(tokFile);
+    assert.notEqual(t2, t1);
+    assert.equal(getRemoteToken({ envToken: '', rpcEnvToken: '', userConfig: {}, tokenFile: tokFile }), t2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('viewer token generation, persistence, rotation, and 0600 permissions', () => {

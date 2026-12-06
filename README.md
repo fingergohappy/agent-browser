@@ -1,81 +1,102 @@
 # agent-browser
 
-Shared persistent Chrome + lightweight Node/Playwright CDP daemon + cross-platform Linux (`systemd --user`) & macOS (`launchd`) services + native macOS AppKit menu bar tray + SSH tunnel remote-CDP mode + optional authenticated web Remote Viewer + Agent Skill.
+Shared persistent Chrome + lightweight Node/Playwright CDP daemon + authenticated Tailscale HTTP JSON-RPC + cross-platform Linux (`systemd --user`) & macOS (`launchd`) services + native macOS AppKit menu bar tray + optional authenticated web Remote Viewer + Agent Skill.
 
-## Recommended Topology (macOS Browser + Headless Linux Agents)
+## Recommended Topology (macOS Browser Host + Headless Linux Agents over HTTP RPC)
 
 ```
-┌──────────────────────────────────────────────┐
-│ macOS (mbp — visible screen)                 │
-│  • GUI Chrome (~/.mcp-profiles/agent)        │
-│    CDP strictly on 127.0.0.1:<cdpPort>       │
-│  • Playwright CDP Daemon (launchd)           │
-│  • Native AppKit Menu Bar Tray (launchd)     │
-└──────────────────────▲───────────────────────┘
-                       │ ssh -N -L 127.0.0.1:9222:127.0.0.1:<mbpPort> mbp
-                       │ (agent-browser-tunnel.service, auto-reconnect)
-┌──────────────────────┴───────────────────────┐
-│ Linux (headless server — agents only)        │
-│  • Playwright CDP Daemon (systemd --user)    │
-│    connects to local 127.0.0.1:9222          │
-│  • agent-browser CLI (unchanged for agents)  │
-│  • Local agent-browser-chrome.service OFF    │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────┐
+│ macOS (mbp — visible screen, program-only)       │
+│  • GUI Chrome (~/.mcp-profiles/agent)            │
+│    CDP strictly on 127.0.0.1:<cdpPort>           │
+│  • Playwright CDP Daemon (launchd)               │
+│    - Local Unix socket (for macOS CLI & Tray)    │
+│    - Authenticated HTTP RPC (127.0.0.1 +         │
+│      Tailscale IP:<rpcPort>, Bearer token)       │
+│  • Native AppKit Menu Bar Tray (launchd)         │
+└──────────────────────▲───────────────────────────┘
+                       │ HTTP POST /cmd + Bearer Token
+                       │ over Tailscale (WireGuard encrypted)
+┌──────────────────────┴───────────────────────────┐
+│ Linux (headless server — zero background daemons)│
+│  • agent-browser CLI only (no tunnel, no daemon) │
+│  • Screenshots & snapshots saved locally         │
+│  • File uploads read locally & sent over RPC     │
+└──────────────────────────────────────────────────┘
 ```
 
 - **Why this works cleanly**:
   - Chrome runs with a real GUI window on macOS, so you watch agents live and take over directly (login, 2FA, CAPTCHA) on your Mac screen.
-  - CDP (`127.0.0.1:<port>`) is **never exposed on Tailscale or LAN** — all cross-host traffic travels over an authenticated, encrypted SSH tunnel (`ssh -L`).
-  - Linux runs its own Playwright daemon against the tunneled `127.0.0.1:9222`, so `agent-browser screenshot /tmp/out.png` and truncated `snapshot` files land directly on Linux's filesystem, and Linux agents keep using the exact same CLI commands.
+  - **Zero background processes on Linux**: no SSH tunnel to drop on sleep/Wi-Fi switch, no second Playwright daemon, and unified tab/session ownership visible right in the macOS menu bar tray.
+  - **Secure by default**: CDP (`127.0.0.1:<port>`) is never exposed on the network; HTTP RPC binds only `127.0.0.1` + Tailscale IPv4 (`100.64.0.0/10`), requires a `0600` Bearer token (`timingSafeEqual`), blocks cross-origin browser requests (`Origin` header rejected), rate-limits auth failures, and restricts remote clients from reading/writing server-local files.
+  - `agent-browser screenshot /tmp/out.png`, `snapshot --out`, and `upload e25 /tmp/file.pdf` all read/write directly on Linux's local filesystem.
 
 ## Install
 
-### 1. macOS (Browser Host: Chrome + Daemon + Native Menu Bar Tray)
+### 1. macOS (Browser Host — Apple Silicon `arm64`, Intel `x86_64`, or Universal)
 
-Requirements:
-- Node.js >= 18 (`asdf`, `mise`, or Homebrew)
-- Google Chrome (`/Applications/Google Chrome.app`) or Chromium
-- Xcode Command Line Tools (`clang`, pre-installed or via `xcode-select --install`) for the native menu bar tray
+You do **not** need a git checkout or source repo on macOS. Choose either **Option A (GitHub Release — no Xcode CLT required)** or **Option B (deploy over SSH from Linux)**:
+
+#### Option A: Install from GitHub Releases (Prebuilt `arm64` / `x86_64` / `universal`)
+
+Every `v*` tag automatically publishes macOS release bundles via GitHub Actions (`.github/workflows/release.yml`):
+- `agent-browser-<tag>-darwin-arm64.tar.gz` — Apple Silicon (M1/M2/M3/M4, e.g. Mac mini)
+- `agent-browser-<tag>-darwin-x86_64.tar.gz` — Intel Mac (e.g. Intel MacBook Pro)
+- `agent-browser-<tag>-darwin-universal.tar.gz` — Universal binary (`arm64` + `x86_64`)
+- Plus standalone tray binaries (`agent-browser-tray-<tag>-darwin-{arm64,x86_64,universal}`) and `SHA256SUMS.txt`
 
 ```bash
-./scripts/install.sh
+tar -xzf agent-browser-<tag>-darwin-universal.tar.gz
+cd agent-browser-<tag>-darwin-universal
+./install-macos.sh
 ```
 
-What this installs:
-- `playwright-core` (`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`; uses system Chrome)
-- CLI wrapper at `~/.local/bin/agent-browser` (ensure `export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`)
-- Native macOS AppKit menu bar tray compiled locally in ~2s with `clang -fobjc-arc -O2 -framework Cocoa` to `~/.local/libexec/agent-browser/agent-browser-tray` (works natively on both Intel x86_64 and Apple Silicon; zero external dependencies, avoids Apple CLT `SwiftBridging` modulemap issues on older macOS installations)
+> `install-macos.sh` installs the prebuilt tray binary (automatically clearing `com.apple.quarantine` if present), sets up the minimal runtime under `~/.local/libexec/agent-browser/`, enables authenticated HTTP RPC, and loads the `launchd` LaunchAgents.
+
+#### Option B: Program-Only Deploy over SSH from Linux
+
+From your Linux workspace, deploy directly to any Intel or Apple Silicon Mac (`mbp`, `mini`, etc.) — compiles the native tray on-host for that Mac's architecture and removes temporary source files:
+
+```bash
+./scripts/deploy-macos.sh mbp    # Intel x86_64
+./scripts/deploy-macos.sh mini   # Apple Silicon arm64
+```
+
+What either option installs on macOS:
+- Minimal runtime under `~/.local/libexec/agent-browser/app/` (`bin/`, `src/`, `skill/`, `playwright-core`)
+- Native macOS AppKit menu bar tray at `~/.local/libexec/agent-browser/agent-browser-tray` (no `.m` source left behind)
+- CLI wrapper at `~/.local/bin/agent-browser`
 - `launchd` LaunchAgents (`RunAtLoad=true`, auto-start on macOS login) in `~/Library/LaunchAgents/`:
   - `com.agent-browser.chrome.plist` — GUI Chrome with persistent `~/.mcp-profiles/agent`, CDP on `127.0.0.1` only
-  - `com.agent-browser.daemon.plist` — Playwright CDP daemon
-  - `com.agent-browser.tray.plist` — Menu bar status icon (Running / Stopped / Error, Chrome & Daemon status, tab & session count, Linux SSH tunnel indicator, Start/Stop/Restart, Open Logs, Open Viewer if enabled)
+  - `com.agent-browser.daemon.plist` — Playwright CDP daemon + authenticated HTTP JSON-RPC (`127.0.0.1` + Tailscale IP, default port `9230`)
+  - `com.agent-browser.tray.plist` — Menu bar status icon (Running / Stopped / Error, Chrome & Daemon status, tab & session count, HTTP RPC status, Start/Stop/Restart, Open Logs, Open Viewer if enabled)
+- Auto-generated RPC token at `~/.config/agent-browser/rpc-token` (`0600`)
 - Logs in `~/Library/Logs/agent-browser/` (`chrome.log`, `daemon.log`, `tray.log`)
 - Skill symlinks at `~/.claude/skills/agent-browser` and `~/.gemini/config/skills/agent-browser`
 
-> **Port conflict note**: Default CDP port is `9222`. If `9222` is already used by another Chrome profile on your Mac, set `"cdpPort": 9225` (or any free port) in `~/.config/agent-browser/config.json` before running `./scripts/install.sh`.
+> **Port conflict note**: Default CDP port is `9222` (pass `--cdp-port 9225` if `9222` is used by another Chrome profile) and default HTTP RPC port is `9230` (override via `--rpc-port`).
 >
-> **Gatekeeper note**: Because `install.sh` compiles `agent-browser-tray` locally with `clang`, macOS does not attach a quarantine flag and Gatekeeper will not block it. If you ever copy a precompiled binary from another machine and macOS blocks it, open **System Settings → Privacy & Security** and click **Allow Anyway** (or run `xattr -d com.apple.quarantine ~/.local/libexec/agent-browser/agent-browser-tray`).
+> **Building releases locally on macOS**: Run `./scripts/build-macos-release.sh --version v0.1.0 --out dist` on any Mac with Xcode CLT to produce all 3 architectures (`arm64`, `x86_64`, `universal`) and `SHA256SUMS.txt`. Pushing a tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers GitHub Actions to test, build, and publish the Release automatically.
+>
+> **Direct macOS install from checkout**: Run `./scripts/install.sh --local --rpc`.
 
-### 2. Linux — Remote Mode (Headless Server Connecting to macOS via SSH Tunnel)
+### 2. Linux — Remote HTTP Mode (Recommended, Zero Daemons)
 
-Requirements:
-- Passwordless SSH access to your Mac (e.g. `ssh mbp` configured in `~/.ssh/config`, `BatchMode=yes` working).
-- Node.js >= 18 (local Chrome is **not** required in remote mode).
-
-```bash
-# If macOS uses default CDP port 9222:
-./scripts/install.sh --remote mbp
-
-# If macOS uses a custom CDP port (e.g. 9225) while keeping Linux local port 9222:
-./scripts/install.sh --remote mbp --remote-port 9225 --cdp-port 9222
-```
+1. Copy the RPC token from macOS to Linux (`0600`):
+   ```bash
+   mkdir -p ~/.config/agent-browser && chmod 700 ~/.config/agent-browser
+   ssh mbp 'cat ~/.config/agent-browser/rpc-token' > ~/.config/agent-browser/rpc-token
+   chmod 600 ~/.config/agent-browser/rpc-token
+   ```
+2. Configure Linux CLI to talk to macOS over Tailscale HTTP RPC:
+   ```bash
+   ./scripts/install.sh --remote-url http://<mbp-tailscale-ip>:9230
+   ```
 
 What this installs:
-- Persists `"mode": "remote"`, `"tunnelHost"`, `"tunnelRemotePort"`, `"cdpPort"` to `~/.config/agent-browser/config.json` (`0600`)
-- Installs & enables `agent-browser-tunnel.service` (`ssh -N -T -L 127.0.0.1:<cdpPort>:127.0.0.1:<remotePort> <host>` with `Restart=always`, `StartLimitIntervalSec=0`, `ServerAliveInterval=15`)
-- Installs & enables remote `agent-browser-daemon.service` (depends on `agent-browser-tunnel.service`, **not** local Chrome)
-- Stops & disables local `agent-browser-chrome.service` so it never fails/restarts on a headless server
-- Skips GTK tray when no `DISPLAY`/`WAYLAND_DISPLAY` is present
+- Persists `"mode": "remote"`, `"remoteUrl"` to `~/.config/agent-browser/config.json` (`0600`)
+- Installs `~/.local/bin/agent-browser` CLI wrapper and skill symlinks
+- Stops & disables all local systemd services (`chrome`, `tunnel`, `daemon`, `tray`) — **zero background processes on Linux**
 
 ### 3. Linux — Local Mode (Optional: Standalone Headless or Desktop Chrome)
 
@@ -83,30 +104,25 @@ What this installs:
 ./scripts/install.sh --local
 ```
 - Installs `agent-browser-chrome.service` (uses `--headless=new` by default on Linux; set `"headless": false` for desktop GUI), `agent-browser-daemon.service`, optional desktop tray, and `.desktop` launcher.
+- Legacy SSH CDP tunnel mode (`./scripts/install.sh --remote mbp`) remains supported as a fallback if you prefer tunneling raw CDP over SSH instead of HTTP RPC.
 
-## Troubleshooting the SSH Tunnel (Linux ↔ macOS)
+## Troubleshooting Remote HTTP RPC (Linux ↔ macOS)
 
-If an agent reports `Chrome CDP not ready` or `connection refused` on Linux:
+If an agent reports `Cannot reach remote agent-browser daemon` or `401` on Linux:
 
-1. **Check overall status on Linux**:
+1. **Check status on Linux**:
    ```bash
    agent-browser status
    ```
-   Verify `Tunnel: active`, `CDP: http://127.0.0.1:9222 (ready - Chrome/...)`, and `Daemon: active`.
-2. **Inspect tunnel & daemon logs**:
-   ```bash
-   agent-browser logs tunnel
-   agent-browser logs daemon
-   ```
-3. **Check SSH connectivity & remote Chrome on macOS**:
-   ```bash
-   ssh -o BatchMode=yes mbp 'agent-browser status'
-   ```
-   - If `mbp` was asleep or SSH key wasn't loaded, wake `mbp` and let `agent-browser-tunnel.service` auto-reconnect (retries every 5s), or run:
+   Verify `mode: remote-http`, `auth: token configured`, and `Daemon: reachable`.
+2. **Check macOS host & RPC status**:
+   - Check the macOS menu bar tray icon (green dot = Chrome + Daemon + RPC running).
+   - Or via SSH:
      ```bash
-     agent-browser restart-tunnel && agent-browser restart-daemon
+     ssh mbp 'agent-browser status && agent-browser rpc'
      ```
-   - If Chrome on `mbp` was quit manually, start it from the macOS menu bar tray (**启动服务**) or via `ssh mbp 'agent-browser start'`.
+3. **If you get `401 Unauthorized`**:
+   - Re-sync `~/.config/agent-browser/rpc-token` from `mbp` (or rotate with `agent-browser rpc --rotate-token` on `mbp`, restart daemon, and copy to Linux).
 
 ## Optional: Built-in Web Remote Viewer (CDP Screencast)
 
@@ -134,7 +150,13 @@ Configured via `~/.config/agent-browser/config.json` or `AGENT_BROWSER_*` enviro
 
 | Setting | Environment Variable | `config.json` key | Default |
 |---|---|---|---|
-| Operating mode | `AGENT_BROWSER_MODE` | `mode` | `remote` if `tunnelHost` set, else `local` |
+| Operating mode | `AGENT_BROWSER_MODE` | `mode` | `remote` if `remoteUrl`/`tunnelHost` set, else `local` |
+| Remote HTTP RPC URL (client) | `AGENT_BROWSER_REMOTE_URL` | `remoteUrl` | `""` (unset) |
+| Remote HTTP RPC token (client) | `AGENT_BROWSER_REMOTE_TOKEN` | `remoteToken` | `~/.config/agent-browser/rpc-token` (`0600`) |
+| Enable HTTP RPC server (host) | `AGENT_BROWSER_RPC_ENABLED` | `rpcEnabled` | `false` (`true` on macOS deploy) |
+| HTTP RPC server port (host) | `AGENT_BROWSER_RPC_PORT` | `rpcPort` | `9230` |
+| HTTP RPC bind hosts (host) | `AGENT_BROWSER_RPC_HOST` | `rpcHosts` | `auto` (`127.0.0.1` + Tailscale IPv4) |
+| HTTP RPC auth token (host) | `AGENT_BROWSER_RPC_TOKEN` | `rpcToken` | `~/.config/agent-browser/rpc-token` (`0600`) |
 | Persistent Chrome profile | `AGENT_BROWSER_PROFILE` | `profileDir` | `~/.mcp-profiles/agent` |
 | Local CDP bind host | `AGENT_BROWSER_CDP_HOST` | `cdpHost` | `127.0.0.1` |
 | Local CDP port | `AGENT_BROWSER_CDP_PORT` | `cdpPort` | `9222` |
@@ -154,6 +176,7 @@ Configured via `~/.config/agent-browser/config.json` or `AGENT_BROWSER_*` enviro
 
 ```bash
 agent-browser status
+agent-browser rpc [--token | --rotate-token]
 agent-browser start | stop | restart | restart-daemon | restart-tunnel | chrome | toggle
 agent-browser logs [chrome|tunnel|daemon|tray]
 agent-browser viewer [--print-url | --token | --rotate-token]

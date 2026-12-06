@@ -1,6 +1,6 @@
 ---
 name: agent-browser
-description: Control the shared persistent Chrome browser via the `agent-browser` CLI (running GUI Chrome on macOS or local Linux, bridged to headless Linux agents over an auto-reconnecting SSH CDP tunnel). Use whenever you need to browse web pages with persistent login state (e.g., SaaS dashboards, admin consoles, authenticated web apps), inspect UI, take screenshots, or run web automation across multiple concurrent agents using isolated tabs.
+description: Control the shared persistent Chrome browser via the `agent-browser` CLI (running GUI Chrome on a macOS or Linux desktop host, accessed locally or from headless Linux agents over authenticated Tailscale HTTP JSON-RPC). Use whenever you need to browse web pages with persistent login state (e.g., SaaS dashboards, admin consoles, authenticated web apps), inspect UI, take screenshots, or run web automation across multiple concurrent agents using isolated tabs.
 ---
 
 # agent-browser: shared persistent Chrome via CLI
@@ -8,11 +8,28 @@ description: Control the shared persistent Chrome browser via the `agent-browser
 `agent-browser` drives a real system Chrome (`~/.mcp-profiles/agent`, persistent logins) through a lightweight Playwright CDP daemon.
 
 - **Topology**:
-  - **macOS (`mbp`)**: Runs visible GUI Chrome + Playwright CDP daemon + native AppKit menu bar tray managed by `launchd` (auto-starts on login). Chrome CDP binds strictly to `127.0.0.1`.
-  - **Linux (headless server)**: Runs `agent-browser-tunnel.service` (persistent `ssh -L` tunnel to macOS's loopback CDP port) + local `agent-browser-daemon.service` managed by `systemd --user`. All agent CLI commands (`open`, `snapshot`, `click`, `screenshot`, etc.) work identically and save screenshots/snapshots to Linux's local filesystem.
-- **Multi-agent tab isolation**: Sessions automatically default to your `TMUX_PANE` (or set `--session <name>` if multiple subagents share a pane). Each session binds to its own tab (`t1`, `t2`, ...).
+  - **Browser host (macOS / desktop, e.g. MacBook / Mac mini)**: Runs visible GUI Chrome + Playwright CDP daemon (exposing authenticated HTTP JSON-RPC on `127.0.0.1` + Tailscale IP) + native AppKit menu bar tray managed by `launchd` (auto-starts on login). Chrome CDP binds strictly to `127.0.0.1`.
+  - **Headless Linux agents**: Run the thin `agent-browser` CLI only (zero background services), sending Bearer-authenticated HTTP JSON-RPC requests to the browser host over Tailscale. All agent CLI commands (`open`, `snapshot`, `click`, `screenshot`, `upload`, etc.) work identically and read/write files directly on Linux's local filesystem.
+- **Multi-agent tab isolation**: Sessions automatically default to your `TMUX_PANE` (prefixed with hostname in remote HTTP mode, or set `--session <name>` if multiple subagents share a pane). Each session binds to its own tab (`t1`, `t2`, ...).
 
 ## Standard workflow
+
+0. **Check / choose which machine runs the browser**
+   - First check if the configured browser host is already reachable:
+     ```bash
+     agent-browser status
+     ```
+   - If the configured host is reachable (`Daemon: reachable`), use it directly.
+   - **If the configured host is unreachable, no browser host is running, or the user asks to start `agent-browser` without specifying which machine**:
+     - **Ask the user which machine they are currently using / want to run the browser on** (e.g., their MacBook, Mac mini, or another desktop host) instead of guessing or silently starting a random host.
+     - Once the user confirms the machine:
+       - If it is the default host and its service is stopped, ask the user to start it from that Mac's menu bar tray (or run `ssh <host> 'agent-browser start'` if authorized).
+       - If it is a different host, target it per-command / per-session without overwriting global config:
+         ```bash
+         AGENT_BROWSER_REMOTE_URL=http://<tailscale-ip>:9230 agent-browser status
+         # (add AGENT_BROWSER_REMOTE_TOKEN_FILE=... or AGENT_BROWSER_REMOTE_TOKEN=... if that host uses a separate token)
+         ```
+         Or update `remoteUrl` in `~/.config/agent-browser/config.json` (and sync `~/.config/agent-browser/rpc-token`) if the user wants to switch the default host.
 
 1. **Open or attach to a tab**
    - Open a URL in your own tab (automatically creates a new tab if unbound, never clobbering another agent's page):
@@ -48,7 +65,7 @@ description: Control the shared persistent Chrome browser via the `agent-browser
    agent-browser wait --text "Saved"
    agent-browser eval "() => document.title"
    ```
-   - Note on `upload` in remote-CDP mode: Chrome runs on the remote macOS host, so file paths passed to `upload` must exist on the browser host (or ask the user to select the file directly in Chrome on macOS).
+   - `upload` works directly with local Linux file paths in remote HTTP RPC mode (files are streamed to the remote browser automatically).
 
 4. **Screenshots & diagnostics**
    ```bash
@@ -57,22 +74,15 @@ description: Control the shared persistent Chrome browser via the `agent-browser
    agent-browser console --level error
    agent-browser network --failed
    ```
-   - When showing screenshots to the user, present them via the `pix` / image gallery skill instead of printing raw local paths.
 
-5. **Checking & recovering the SSH tunnel (Linux remote mode)**
-   - If Chrome CDP is unreachable (e.g., `mbp` slept or network switched):
-     ```bash
-     agent-browser status           # Check Tunnel, CDP, and Daemon state
-     agent-browser logs tunnel      # Inspect SSH tunnel errors
-     agent-browser restart-tunnel   # Bounce SSH tunnel
-     agent-browser restart-daemon   # Reconnect Playwright daemon (preserves Chrome & tabs)
-     ```
-   - If `mbp`'s Chrome itself is stopped, ask the user to start it from the macOS menu bar tray (or run `ssh mbp 'agent-browser start'` if authorized).
+5. **Troubleshooting remote connectivity (Linux remote HTTP mode)**
+   - If the remote daemon is unreachable (e.g., the browser host slept or Chrome/Daemon stopped), run `agent-browser status`, confirm with the user which machine they want to use, and have them wake/start it from the menu bar tray (or run `ssh <host> 'agent-browser start'` if authorized).
+   - If `401 Unauthorized` is reported, re-sync `~/.config/agent-browser/rpc-token` from that browser host.
 
 ## Rules for concurrent agents
 
 - **Do not shut down the browser when finished**: the user controls closing the browser manually (via the macOS menu bar tray). **Never run `agent-browser stop`** unless the user explicitly asks, and do not automatically run `agent-browser close` at the end of a task (closing the last tab exits Chrome; only use `agent-browser close` if explicitly asked to close a specific extra tab).
 - **Never overwrite another agent's tab**: use `open` / `new-tab` with your own session (default `TMUX_PANE`, or `--session <unique-name>`).
 - **Avoid hard sleeps**: prefer `agent-browser wait <ref-or-selector>`, `wait --text "..."`, or `wait --url "..."`.
-- **If the daemon ever glitches**, run `agent-browser restart-daemon` — this restarts only the Node daemon while preserving Chrome and all logged-in tabs.
-- **If a page requires manual login/CAPTCHA/2FA**, run `agent-browser focus` to bring your tab forward on the user's macOS Chrome window, then stop and ask the user to complete it directly on screen (or in the optional Remote Viewer if enabled via `agent-browser viewer`).
+- **If the daemon ever glitches**: restart only the daemon on the **browser host** (via the macOS menu bar tray **重启 Daemon**, or `ssh <host> 'agent-browser restart-daemon'`; in local mode run `agent-browser restart-daemon`) — this preserves Chrome and all logged-in tabs.
+- **If a page requires manual login/CAPTCHA/2FA**, run `agent-browser focus` to bring your tab forward on the user's browser window, then stop and ask the user to complete it directly on screen (or in the optional Remote Viewer if enabled via `agent-browser viewer`).

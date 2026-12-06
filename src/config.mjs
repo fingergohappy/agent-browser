@@ -13,6 +13,7 @@ export const CONFIG_DIR =
   process.env.AGENT_BROWSER_CONFIG_DIR || path.join(HOME, '.config', 'agent-browser');
 export const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 export const TOKEN_FILE = path.join(CONFIG_DIR, 'viewer-token');
+export const RPC_TOKEN_FILE = path.join(CONFIG_DIR, 'rpc-token');
 
 export function loadUserConfig(configPath = CONFIG_FILE) {
   try {
@@ -124,18 +125,58 @@ export const TUNNEL_SSH_ARGS = (() => {
   return [];
 })();
 
-export function resolveMode({ envMode, configMode, tunnelHost } = {}) {
+// Authenticated HTTP JSON-RPC server (host side) & remote HTTP client configuration
+export const RPC_ENABLED = parseBool(
+  process.env.AGENT_BROWSER_RPC_ENABLED ?? USER_CONFIG.rpcEnabled,
+  false
+);
+export const RPC_PORT = parsePort(
+  process.env.AGENT_BROWSER_RPC_PORT ?? USER_CONFIG.rpcPort,
+  9230
+);
+export const RPC_HOST_SPEC =
+  process.env.AGENT_BROWSER_RPC_HOST || USER_CONFIG.rpcHosts || 'auto';
+export const REMOTE_URL = String(
+  process.env.AGENT_BROWSER_REMOTE_URL || USER_CONFIG.remoteUrl || ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+export const REMOTE_TOKEN_FILE =
+  process.env.AGENT_BROWSER_REMOTE_TOKEN_FILE ||
+  USER_CONFIG.remoteTokenFile ||
+  RPC_TOKEN_FILE;
+
+export function resolveMode({ envMode, configMode, tunnelHost, remoteUrl } = {}) {
   const raw = String(envMode || configMode || '').trim().toLowerCase();
   if (raw === 'remote' || raw === 'local') return raw;
-  return tunnelHost ? 'remote' : 'local';
+  return remoteUrl || tunnelHost ? 'remote' : 'local';
+}
+
+export function resolveRemoteTransport({
+  mode = MODE,
+  remoteUrl = REMOTE_URL,
+  tunnelHost = TUNNEL_HOST,
+} = {}) {
+  if (mode !== 'remote') return 'local';
+  if (remoteUrl) return 'http';
+  if (tunnelHost) return 'ssh';
+  return 'ssh';
 }
 
 export const MODE = resolveMode({
   envMode: process.env.AGENT_BROWSER_MODE,
   configMode: USER_CONFIG.mode,
   tunnelHost: TUNNEL_HOST,
+  remoteUrl: REMOTE_URL,
 });
 export const IS_REMOTE_MODE = MODE === 'remote';
+export const REMOTE_TRANSPORT = resolveRemoteTransport({
+  mode: MODE,
+  remoteUrl: REMOTE_URL,
+  tunnelHost: TUNNEL_HOST,
+});
+export const IS_HTTP_REMOTE = MODE === 'remote' && Boolean(REMOTE_URL);
+export const IS_SSH_REMOTE = MODE === 'remote' && !REMOTE_URL;
 
 // Default to GUI Chrome on macOS (user views & interacts directly on screen),
 // and headless=new on Linux servers (can be overridden via config/env).
@@ -219,6 +260,10 @@ export function resolveSessionName(explicit) {
   }
   if (process.env.TMUX_PANE && process.env.TMUX_PANE.trim()) {
     const raw = process.env.TMUX_PANE.trim().replace(/^%/, '');
+    if (IS_HTTP_REMOTE) {
+      const shortHost = (os.hostname() || 'remote').split('.')[0];
+      return `${shortHost}-pane-${raw}`;
+    }
     return `pane-${raw}`;
   }
   return 'default';
@@ -279,7 +324,7 @@ export function detectLanIpv4s(ifaces = os.networkInterfaces()) {
   return [...new Set(result)];
 }
 
-export function resolveViewerBindHosts(spec = VIEWER_HOST_SPEC, ifaces = os.networkInterfaces()) {
+export function resolveBindHosts(spec = 'auto', ifaces = os.networkInterfaces()) {
   let rawTokens = [];
   if (Array.isArray(spec)) {
     rawTokens = spec.map((s) => String(s).trim()).filter(Boolean);
@@ -315,33 +360,19 @@ export function resolveViewerBindHosts(spec = VIEWER_HOST_SPEC, ifaces = os.netw
   return deduped.length > 0 ? deduped : ['127.0.0.1'];
 }
 
-export function getViewerToken({
-  envToken = process.env.AGENT_BROWSER_VIEWER_TOKEN,
-  userConfig = USER_CONFIG,
-  tokenFile = TOKEN_FILE,
-} = {}) {
-  if (envToken && String(envToken).trim()) {
-    return String(envToken).trim();
-  }
-  if (userConfig?.viewerToken && String(userConfig.viewerToken).trim()) {
-    return String(userConfig.viewerToken).trim();
-  }
-  try {
-    if (fs.existsSync(tokenFile)) {
-      const content = fs.readFileSync(tokenFile, 'utf8').trim();
-      if (content) return content;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+export function resolveViewerBindHosts(spec = VIEWER_HOST_SPEC, ifaces = os.networkInterfaces()) {
+  return resolveBindHosts(spec, ifaces);
 }
 
-export function generateViewerToken() {
+export function resolveRpcBindHosts(spec = RPC_HOST_SPEC, ifaces = os.networkInterfaces()) {
+  return resolveBindHosts(spec, ifaces);
+}
+
+export function generateSecretToken() {
   return crypto.randomBytes(24).toString('base64url');
 }
 
-export function writeViewerToken(token, tokenFile = TOKEN_FILE) {
+export function writeSecretToken(token, tokenFile) {
   const dir = path.dirname(tokenFile);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(tokenFile, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -353,16 +384,97 @@ export function writeViewerToken(token, tokenFile = TOKEN_FILE) {
   return token;
 }
 
+function readTokenFile(tokenFile) {
+  try {
+    if (tokenFile && fs.existsSync(tokenFile)) {
+      const content = fs.readFileSync(tokenFile, 'utf8').trim();
+      if (content) return content;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function getViewerToken({
+  envToken = process.env.AGENT_BROWSER_VIEWER_TOKEN,
+  userConfig = USER_CONFIG,
+  tokenFile = TOKEN_FILE,
+} = {}) {
+  if (envToken && String(envToken).trim()) {
+    return String(envToken).trim();
+  }
+  if (userConfig?.viewerToken && String(userConfig.viewerToken).trim()) {
+    return String(userConfig.viewerToken).trim();
+  }
+  return readTokenFile(tokenFile);
+}
+
+export function generateViewerToken() {
+  return generateSecretToken();
+}
+
+export function writeViewerToken(token, tokenFile = TOKEN_FILE) {
+  return writeSecretToken(token, tokenFile);
+}
+
 export function ensureViewerToken(opts = {}) {
   const existing = getViewerToken(opts);
   if (existing) return existing;
-  const token = generateViewerToken();
-  return writeViewerToken(token, opts.tokenFile || TOKEN_FILE);
+  const token = generateSecretToken();
+  return writeSecretToken(token, opts.tokenFile || TOKEN_FILE);
 }
 
 export function rotateViewerToken(tokenFile = TOKEN_FILE) {
-  const token = generateViewerToken();
-  return writeViewerToken(token, tokenFile);
+  const token = generateSecretToken();
+  return writeSecretToken(token, tokenFile);
+}
+
+export function getRpcToken({
+  envToken = process.env.AGENT_BROWSER_RPC_TOKEN,
+  userConfig = USER_CONFIG,
+  tokenFile = RPC_TOKEN_FILE,
+} = {}) {
+  if (envToken && String(envToken).trim()) {
+    return String(envToken).trim();
+  }
+  if (userConfig?.rpcToken && String(userConfig.rpcToken).trim()) {
+    return String(userConfig.rpcToken).trim();
+  }
+  return readTokenFile(tokenFile);
+}
+
+export function ensureRpcToken(opts = {}) {
+  const existing = getRpcToken(opts);
+  if (existing) return existing;
+  const token = generateSecretToken();
+  return writeSecretToken(token, opts.tokenFile || RPC_TOKEN_FILE);
+}
+
+export function rotateRpcToken(tokenFile = RPC_TOKEN_FILE) {
+  const token = generateSecretToken();
+  return writeSecretToken(token, tokenFile);
+}
+
+export function getRemoteToken({
+  envToken = process.env.AGENT_BROWSER_REMOTE_TOKEN,
+  rpcEnvToken = process.env.AGENT_BROWSER_RPC_TOKEN,
+  userConfig = USER_CONFIG,
+  tokenFile = REMOTE_TOKEN_FILE,
+} = {}) {
+  if (envToken && String(envToken).trim()) {
+    return String(envToken).trim();
+  }
+  if (userConfig?.remoteToken && String(userConfig.remoteToken).trim()) {
+    return String(userConfig.remoteToken).trim();
+  }
+  if (rpcEnvToken && String(rpcEnvToken).trim()) {
+    return String(rpcEnvToken).trim();
+  }
+  if (userConfig?.rpcToken && String(userConfig.rpcToken).trim()) {
+    return String(userConfig.rpcToken).trim();
+  }
+  return readTokenFile(tokenFile);
 }
 
 export function buildTunnelSshArgs({

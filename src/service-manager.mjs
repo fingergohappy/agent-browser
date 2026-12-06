@@ -9,6 +9,7 @@ import {
   DAEMON_LABEL,
   DAEMON_PLIST,
   DAEMON_UNIT,
+  IS_HTTP_REMOTE,
   IS_LINUX,
   IS_MAC,
   IS_REMOTE_MODE,
@@ -16,6 +17,7 @@ import {
   MAC_LOG_DIR,
   MODE,
   PLATFORM,
+  REMOTE_URL,
   SOCKET_PATH,
   STATE_DIR,
   TRAY_LABEL,
@@ -25,6 +27,13 @@ import {
   UID,
   getSystemdEnv,
 } from './config.mjs';
+
+function remoteHttpServiceError() {
+  return new Error(
+    `agent-browser is configured in remote HTTP mode (${REMOTE_URL}); no local Chrome, tunnel, or daemon services are needed. ` +
+      `Manage Chrome & Daemon on the remote browser host (e.g. via the macOS menu bar tray).`
+  );
+}
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -225,6 +234,17 @@ export function notify(title, body, urgency = 'normal') {
 }
 
 export function getServiceStates() {
+  if (IS_HTTP_REMOTE) {
+    return {
+      manager: 'none (remote-http)',
+      mode: MODE,
+      transport: 'http',
+      chrome: `remote (${REMOTE_URL})`,
+      tunnel: 'n/a',
+      daemon: `remote (${REMOTE_URL})`,
+      tray: 'n/a',
+    };
+  }
   if (IS_LINUX) {
     return {
       manager: 'systemd',
@@ -256,6 +276,7 @@ export function getServiceStates() {
 }
 
 export function isAnyServiceActive() {
+  if (IS_HTTP_REMOTE) return false;
   if (IS_LINUX) {
     if (IS_REMOTE_MODE) {
       return unitIsActive(DAEMON_UNIT) || (Boolean(TUNNEL_HOST) && unitIsActive(TUNNEL_UNIT));
@@ -280,6 +301,9 @@ export async function waitForCdp(isCdpReady, maxSeconds = 20) {
 }
 
 export async function restartTunnelOnly({ isCdpReady }) {
+  if (IS_HTTP_REMOTE) {
+    throw remoteHttpServiceError();
+  }
   if (!IS_LINUX) {
     throw new Error('systemd SSH tunnel management is only supported on Linux.');
   }
@@ -303,6 +327,9 @@ export async function restartTunnelOnly({ isCdpReady }) {
 }
 
 export async function startChromeOnly({ isCdpReady }) {
+  if (IS_HTTP_REMOTE) {
+    throw remoteHttpServiceError();
+  }
   if (IS_REMOTE_MODE) {
     throw new Error(
       `agent-browser is in remote mode (${TUNNEL_HOST || CDP_URL}); Chrome runs on the remote host, not locally.\n` +
@@ -334,6 +361,9 @@ export async function startChromeOnly({ isCdpReady }) {
 }
 
 export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
+  if (IS_HTTP_REMOTE) {
+    throw remoteHttpServiceError();
+  }
   return await withStartLock(async () => {
     const existing = await getHealth(800);
     if (existing && existing.connected) return existing;
@@ -414,6 +444,9 @@ export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
 }
 
 export async function stopServices() {
+  if (IS_HTTP_REMOTE) {
+    throw remoteHttpServiceError();
+  }
   if (IS_LINUX) {
     const units = IS_REMOTE_MODE
       ? [DAEMON_UNIT, ...(TUNNEL_HOST ? [TUNNEL_UNIT] : [])]
@@ -439,6 +472,9 @@ export async function stopServices() {
 }
 
 export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
+  if (IS_HTTP_REMOTE) {
+    throw remoteHttpServiceError();
+  }
   if (IS_LINUX) {
     if (IS_REMOTE_MODE && TUNNEL_HOST && !unitIsActive(TUNNEL_UNIT)) {
       systemctlUser(['start', TUNNEL_UNIT]);
@@ -472,6 +508,9 @@ export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
 }
 
 export function followLogs(target) {
+  if (IS_HTTP_REMOTE) {
+    throw remoteHttpServiceError();
+  }
   if (IS_LINUX) {
     let units = IS_REMOTE_MODE
       ? [TUNNEL_UNIT, DAEMON_UNIT]

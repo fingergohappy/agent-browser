@@ -107,6 +107,10 @@ typedef NS_ENUM(NSInteger, ABOverallState) {
 @property (nonatomic, assign) NSInteger sessionsCount;
 @property (nonatomic, assign) BOOL viewerEnabled;
 @property (nonatomic, copy, nullable) NSString *viewerURL;
+@property (nonatomic, assign) BOOL rpcEnabled;
+@property (nonatomic, copy, nullable) NSString *rpcURL;
+@property (nonatomic, assign) NSInteger rpcRequestsCount;
+@property (nonatomic, assign) NSInteger rpcRecentClientsCount;
 @end
 @implementation ABDaemonHealth @end
 
@@ -314,6 +318,27 @@ static ABDaemonHealth *ABProbeDaemonHealth(NSString *socketPath) {
             h.viewerURL = preferred;
         }
     }
+
+    if ([obj[@"rpc"] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *r = obj[@"rpc"];
+        h.rpcEnabled = [r[@"enabled"] boolValue];
+        h.rpcRequestsCount = [r[@"requestsCount"] integerValue];
+        h.rpcRecentClientsCount = [r[@"recentClientsCount"] integerValue];
+        if ([r[@"urls"] isKindOfClass:[NSArray class]]) {
+            NSArray *urls = r[@"urls"];
+            NSString *preferred = nil;
+            for (id item in urls) {
+                if ([item isKindOfClass:[NSString class]]) {
+                    if (![(NSString *)item containsString:@"127.0.0.1"]) {
+                        preferred = item;
+                        break;
+                    }
+                    if (!preferred) preferred = item;
+                }
+            }
+            h.rpcURL = preferred;
+        }
+    }
     return h;
 }
 
@@ -467,8 +492,8 @@ static NSImage *ABMakeStatusIcon(ABOverallState state) {
     self.itemHeader = [[NSMenuItem alloc] initWithTitle:@"○ 检查状态中..." action:nil keyEquivalent:@""];
     self.itemChrome = [[NSMenuItem alloc] initWithTitle:@"Chrome: -" action:nil keyEquivalent:@""];
     self.itemDaemon = [[NSMenuItem alloc] initWithTitle:@"Daemon: -" action:nil keyEquivalent:@""];
-    self.itemCounts = [[NSMenuItem alloc] initWithTitle:@"标签页: -  |  本地会话: -" action:nil keyEquivalent:@""];
-    self.itemTunnel = [[NSMenuItem alloc] initWithTitle:@"远程隧道 (Linux): -" action:nil keyEquivalent:@""];
+    self.itemCounts = [[NSMenuItem alloc] initWithTitle:@"标签页: -  |  活跃会话: -" action:nil keyEquivalent:@""];
+    self.itemTunnel = [[NSMenuItem alloc] initWithTitle:@"远程访问: -" action:nil keyEquivalent:@""];
 
     for (NSMenuItem *it in @[self.itemHeader, self.itemChrome, self.itemDaemon, self.itemCounts, self.itemTunnel]) {
         it.enabled = NO;
@@ -580,17 +605,32 @@ static NSImage *ABMakeStatusIcon(ABOverallState state) {
         self.itemDaemon.title = @"Daemon: 已停止";
     }
 
-    self.itemCounts.title = [NSString stringWithFormat:@"标签页: %@  |  本地会话: %@", tabsText, sessText];
+    self.itemCounts.title = [NSString stringWithFormat:@"标签页: %@  |  活跃会话: %@", tabsText, sessText];
 
-    if (snap.sshTunnelCount > 0) {
+    NSString *remoteShort = @"";
+    if (snap.daemonHealth && snap.daemonHealth.rpcEnabled && snap.daemonHealth.rpcURL.length > 0) {
+        NSString *displayAddr = snap.daemonHealth.rpcURL;
+        if ([displayAddr hasPrefix:@"http://"]) {
+            displayAddr = [displayAddr substringFromIndex:7];
+        } else if ([displayAddr hasPrefix:@"https://"]) {
+            displayAddr = [displayAddr substringFromIndex:8];
+        }
+        if (snap.daemonHealth.rpcRecentClientsCount > 0) {
+            self.itemTunnel.title = [NSString stringWithFormat:@"远程 HTTP RPC: ● %@ (%ld 活跃)",
+                                     displayAddr, (long)snap.daemonHealth.rpcRecentClientsCount];
+        } else {
+            self.itemTunnel.title = [NSString stringWithFormat:@"远程 HTTP RPC: ● %@", displayAddr];
+        }
+        remoteShort = @" · RPC";
+    } else if (snap.sshTunnelCount > 0) {
         self.itemTunnel.title = [NSString stringWithFormat:@"远程隧道 (Linux): ● 已连接 (%ld)", (long)snap.sshTunnelCount];
+        remoteShort = @" · 隧道已连";
     } else {
-        self.itemTunnel.title = @"远程隧道 (Linux): ○ 未连接";
+        self.itemTunnel.title = @"远程访问: ○ 未开启";
     }
 
-    NSString *tunnelShort = snap.sshTunnelCount > 0 ? @" · 隧道已连" : @"";
     self.statusItem.button.toolTip = [NSString stringWithFormat:@"Agent Browser: %@ · %@ 页%@",
-                                      self.itemHeader.title, tabsText, tunnelShort];
+                                      self.itemHeader.title, tabsText, remoteShort];
 
     if (snap.daemonHealth && snap.daemonHealth.viewerEnabled && snap.daemonHealth.viewerURL.length > 0) {
         self.itemOpenViewer.hidden = NO;
@@ -640,7 +680,7 @@ static NSImage *ABMakeStatusIcon(ABOverallState state) {
 
         NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
         NSString *home = NSHomeDirectory();
-        NSString *prefix = [NSString stringWithFormat:@"%@/.local/bin:%@/.asdf/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home, home];
+        NSString *prefix = [NSString stringWithFormat:@"%@/.local/bin:%@/.asdf/shims:%@/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home, home, home];
         NSString *curPath = env[@"PATH"];
         env[@"PATH"] = curPath.length > 0 ? [NSString stringWithFormat:@"%@:%@", prefix, curPath] : prefix;
         task.environment = env;

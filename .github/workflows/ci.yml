@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Check shell scripts syntax
+        run: bash -n scripts/*.sh
+
+      - name: Run tests
+        run: npm test
+
+  build-and-test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build macOS arm64, x86_64, and universal artifacts
+        run: ./scripts/build-macos-release.sh --version ci --out dist
+
+      - name: Verify checksums and architectures
+        run: |
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          lipo -info dist/agent-browser-tray-ci-darwin-arm64
+          lipo -info dist/agent-browser-tray-ci-darwin-x86_64
+          lipo -info dist/agent-browser-tray-ci-darwin-universal

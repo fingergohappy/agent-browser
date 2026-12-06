@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import {
@@ -8,12 +9,17 @@ import {
   CDP_URL,
   DEFAULT_ACTION_TIMEOUT,
   DEFAULT_NAV_TIMEOUT,
+  RPC_ENABLED,
+  RPC_HOST_SPEC,
+  RPC_PORT,
+  RPC_TOKEN_FILE,
   SCREENSHOT_DIR,
   SNAPSHOT_DIR,
   SOCKET_PATH,
   STATE_DIR,
   VIEWER_ENABLED,
 } from './config.mjs';
+import { startRpcServer } from './rpc-server.mjs';
 import { startViewerServer } from './viewer.mjs';
 
 const MAX_LOG_ENTRIES = 200;
@@ -23,6 +29,7 @@ let browser = null;
 let context = null;
 let server = null;
 let viewer = null;
+let rpcServer = null;
 let shuttingDown = false;
 let nextTabSeq = 1;
 
@@ -244,8 +251,9 @@ function timestampSlug() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
-async function handleCommand(body) {
+async function handleCommand(body, ctx = {}) {
   const { command, session = 'default', tab, args = {}, timeout } = body || {};
+  const isRemoteRpc = Boolean(ctx?.remoteRpc);
   const actionTimeout = Number(timeout || DEFAULT_ACTION_TIMEOUT);
   const navTimeout = Number(timeout || DEFAULT_NAV_TIMEOUT);
 
@@ -356,6 +364,21 @@ async function handleCommand(body) {
       const { tabId, page } = await resolvePageForSession(session, tab, 'read');
       const snap = await captureAiSnapshot(page, { depth: args.depth, timeout: actionTimeout });
       const title = await page.title().catch(() => '');
+      const inline = isRemoteRpc || Boolean(args.inline);
+
+      if (inline) {
+        return {
+          ok: true,
+          session,
+          tabId,
+          url: page.url(),
+          title,
+          truncated: false,
+          totalChars: snap.length,
+          snapshot: snap,
+        };
+      }
+
       const maxChars = Number(args.maxChars || 30000);
 
       if (args.out) {
@@ -457,6 +480,29 @@ async function handleCommand(body) {
 
     case 'screenshot': {
       const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      const returnBase64 = isRemoteRpc || Boolean(args.returnBase64);
+      if (returnBase64) {
+        const imgType = args.type === 'jpeg' ? 'jpeg' : 'png';
+        const buf = args.target
+          ? await resolveLocator(page, args.target).screenshot({
+              type: imgType,
+              timeout: actionTimeout,
+            })
+          : await page.screenshot({
+              type: imgType,
+              fullPage: Boolean(args.fullPage),
+              timeout: actionTimeout,
+            });
+        return {
+          ok: true,
+          session,
+          tabId,
+          url: page.url(),
+          mimeType: imgType === 'jpeg' ? 'image/jpeg' : 'image/png',
+          dataBase64: buf.toString('base64'),
+        };
+      }
+
       const outPath = args.out
         ? path.resolve(args.out)
         : path.join(SCREENSHOT_DIR, `${tabId}-${timestampSlug()}.png`);
@@ -545,6 +591,18 @@ async function handleCommand(body) {
 
     case 'upload': {
       const { tabId, page } = await resolvePageForSession(session, tab, 'read');
+      if (Array.isArray(args.filePayloads) && args.filePayloads.length > 0) {
+        const payloads = args.filePayloads.map((p) => ({
+          name: path.basename(String(p?.name || 'file')),
+          mimeType: String(p?.mimeType || 'application/octet-stream'),
+          buffer: Buffer.from(String(p?.dataBase64 || ''), 'base64'),
+        }));
+        await resolveLocator(page, args.target).setInputFiles(payloads, { timeout: actionTimeout });
+        return { ok: true, session, tabId, url: page.url(), files: payloads.map((p) => p.name) };
+      }
+      if (isRemoteRpc) {
+        throw new Error('Remote HTTP upload requires filePayloads instead of server-local file paths.');
+      }
       const files = (args.files || []).map((f) => path.resolve(f));
       await resolveLocator(page, args.target).setInputFiles(files, { timeout: actionTimeout });
       return { ok: true, session, tabId, url: page.url(), files };
@@ -703,6 +761,14 @@ async function shutdown(signal, exitCode = 0) {
   shuttingDown = true;
   console.log(`[agent-browser-daemon] shutting down (${signal})...`);
 
+  if (rpcServer) {
+    try {
+      await rpcServer.close();
+    } catch {
+      // ignore
+    }
+    rpcServer = null;
+  }
   if (viewer) {
     try {
       await viewer.close();
@@ -787,25 +853,46 @@ async function main() {
     }
   }
 
+  function buildHealthPayload() {
+    const liveTabs = [...tabById.values()].filter((p) => !p.isClosed()).length;
+    return {
+      ok: true,
+      pid: process.pid,
+      hostname: os.hostname(),
+      cdpUrl: CDP_URL,
+      connected: Boolean(browser && context),
+      tabsCount: liveTabs,
+      sessionsCount: sessions.size,
+      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      viewer: viewer ? viewer.getStatus() : { enabled: false },
+      rpc: rpcServer ? rpcServer.getStatus() : { enabled: false },
+    };
+  }
+
+  if (RPC_ENABLED) {
+    try {
+      rpcServer = await startRpcServer({
+        handleHealth: buildHealthPayload,
+        handleCommand,
+        port: RPC_PORT,
+        hostSpec: RPC_HOST_SPEC,
+        tokenFile: RPC_TOKEN_FILE,
+      });
+    } catch (err) {
+      console.error(`[agent-browser-daemon] Warning: HTTP RPC server failed to start: ${err?.message || err}`);
+      rpcServer = null;
+    }
+  }
+
   server = http.createServer(async (req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/health') {
-        const liveTabs = [...tabById.values()].filter((p) => !p.isClosed()).length;
-        return sendJson(res, 200, {
-          ok: true,
-          pid: process.pid,
-          cdpUrl: CDP_URL,
-          connected: Boolean(browser && context),
-          tabsCount: liveTabs,
-          sessionsCount: sessions.size,
-          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-          viewer: viewer ? viewer.getStatus() : { enabled: false },
-        });
+        return sendJson(res, 200, buildHealthPayload());
       }
 
       if (req.method === 'POST' && req.url === '/cmd') {
         const body = await readJsonBody(req);
-        const result = await handleCommand(body);
+        const result = await handleCommand(body, { remoteRpc: false });
         return sendJson(res, 200, result);
       }
 
