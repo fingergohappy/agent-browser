@@ -1,0 +1,1088 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Agent Browser — Remote View</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --bar: #161b22;
+    --bar2: #1c2128;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100dvh; width: 100vw; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+
+  /* Tab bar */
+  .tabs-bar {
+    display: flex; align-items: center; gap: 4px;
+    padding: 6px 8px 0; background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+  }
+  .tabs-bar::-webkit-scrollbar { display: none; }
+  .tab {
+    display: flex; align-items: center; gap: 6px;
+    max-width: 220px; min-width: 96px; height: 32px;
+    padding: 0 8px 0 10px; border-radius: 8px 8px 0 0;
+    background: var(--bar); border: 1px solid transparent; border-bottom: 0;
+    color: var(--muted); font-size: 12px; cursor: pointer;
+    user-select: none; flex-shrink: 0;
+  }
+  .tab:hover { color: var(--text); background: var(--bar2); }
+  .tab.active {
+    background: var(--bar2); color: var(--text);
+    border-color: var(--border);
+  }
+  .tab-id {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px; padding: 1px 4px; border-radius: 4px;
+    background: rgba(88, 166, 255, 0.16); color: var(--accent); flex-shrink: 0;
+  }
+  .tab-owner {
+    font-size: 10px; padding: 1px 4px; border-radius: 4px;
+    background: rgba(63, 185, 80, 0.16); color: var(--green); flex-shrink: 0;
+  }
+  .tab-title {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+  .tab-close {
+    width: 18px; height: 18px; border: 0; border-radius: 4px;
+    background: transparent; color: var(--muted); cursor: pointer;
+    display: grid; place-items: center; font-size: 14px; line-height: 1;
+    flex-shrink: 0; padding: 0;
+  }
+  .tab-close:hover { background: rgba(248, 81, 73, 0.2); color: var(--red); }
+  .tab-add {
+    width: 28px; height: 28px; margin-bottom: 4px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--bar); color: var(--text);
+    cursor: pointer; font-size: 16px; line-height: 1; flex-shrink: 0;
+    display: grid; place-items: center;
+  }
+  .tab-add:hover { background: var(--bar2); border-color: var(--accent); }
+
+  /* Toolbar */
+  .toolbar {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px; background: var(--bar2);
+    border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: nowrap;
+  }
+  .btn {
+    height: 30px; min-width: 30px; padding: 0 8px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bar); color: var(--text); font-size: 13px;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    gap: 4px; flex-shrink: 0; user-select: none;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.active { background: rgba(88, 166, 255, 0.2); border-color: var(--accent); color: var(--accent); }
+  .url-form { flex: 1; min-width: 80px; display: flex; }
+  .url-input {
+    width: 100%; height: 30px; padding: 0 10px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--text); font-size: 13px;
+    outline: none;
+  }
+  .url-input:focus { border-color: var(--accent); }
+  select.btn { padding: 0 6px; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; color: var(--muted); padding: 0 6px; flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); }
+  .dot.ok { background: var(--green); }
+  .dot.err { background: var(--red); }
+
+  /* Input / IME / Mobile bar */
+  .ime-bar {
+    display: none; align-items: center; gap: 6px; padding: 6px 8px;
+    background: var(--bar); border-bottom: 1px solid var(--border);
+    flex-shrink: 0; flex-wrap: wrap;
+  }
+  .ime-bar.open { display: flex; }
+  .ime-input {
+    flex: 1; min-width: 160px; height: 34px; padding: 0 10px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--text); font-size: 14px; outline: none;
+  }
+  .ime-input:focus { border-color: var(--accent); }
+
+  /* Viewport */
+  .stage {
+    position: relative; flex: 1; min-height: 0;
+    background: #05070a; overflow: auto;
+    display: flex; align-items: center; justify-content: center;
+    touch-action: none;
+  }
+  .stage.one-to-one {
+    align-items: flex-start; justify-content: flex-start;
+  }
+  #screen {
+    display: block; background: #fff; outline: none;
+    max-width: 100%; max-height: 100%; object-fit: contain;
+    box-shadow: 0 0 24px rgba(0,0,0,0.6); cursor: default;
+  }
+  .stage.one-to-one #screen {
+    max-width: none; max-height: none;
+  }
+  /* Hidden IME/keyboard capture proxy for desktop typing & CJK IME */
+  #imeProxy {
+    position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+    opacity: 0; pointer-events: none;
+  }
+
+  /* Toast & Modals */
+  .toast {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(22, 27, 34, 0.95); border: 1px solid var(--border);
+    color: var(--text); padding: 8px 14px; border-radius: 8px; font-size: 13px;
+    pointer-events: none; opacity: 0; transition: opacity 0.18s; z-index: 40;
+    max-width: 90vw; text-align: center;
+  }
+  .toast.show { opacity: 1; }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65);
+    display: none; place-items: center; z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.open { display: grid; }
+  .modal {
+    width: 100%; max-width: 420px; background: var(--bar);
+    border: 1px solid var(--border); border-radius: 12px; padding: 20px;
+  }
+  .modal h3 { margin: 0 0 10px; font-size: 16px; }
+  .modal p { margin: 0 0 14px; font-size: 13px; color: #c9d1d9; white-space: pre-wrap; word-break: break-word; }
+  .modal input[type=text] {
+    width: 100%; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    margin-bottom: 14px; font-size: 14px;
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .btn-primary { background: #238636; border-color: #2ea043; color: #fff; }
+  .btn-primary:hover { background: #2ea043; }
+
+  .drawer {
+    position: fixed; right: 12px; top: 82px; width: 320px; max-width: calc(100vw - 24px);
+    max-height: 60vh; overflow-y: auto; background: var(--bar);
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    display: none; z-index: 35; box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+  }
+  .drawer.open { display: block; }
+  .dl-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 12px;
+  }
+  .dl-item:last-child { border-bottom: 0; }
+  .dl-item a { color: var(--accent); text-decoration: none; font-weight: 600; }
+
+  .hide-sm { display: inline; }
+  @media (max-width: 680px) {
+    .hide-sm { display: none; }
+    .toolbar { gap: 4px; padding: 5px 6px; }
+    .btn { padding: 0 6px; font-size: 12px; }
+    .status-pill { padding: 0 2px; }
+  }
+</style>
+</head>
+<body>
+  <div class="tabs-bar" id="tabsBar">
+    <button class="tab-add" id="btnNewTab" title="New Tab">+</button>
+  </div>
+
+  <div class="toolbar">
+    <button class="btn" id="btnBack" title="Back">&#8592;</button>
+    <button class="btn" id="btnFwd" title="Forward">&#8594;</button>
+    <button class="btn" id="btnReload" title="Reload">&#8635;</button>
+
+    <form class="url-form" id="urlForm">
+      <input class="url-input" id="urlInput" type="text" spellcheck="false" autocomplete="off" placeholder="Enter URL..." />
+    </form>
+
+    <button class="btn" id="btnIme" title="Text / Chinese IME / Mobile Keyboard">&#9000;<span class="hide-sm"> Input</span></button>
+    <button class="btn" id="btnClip" title="Copy selection from browser">&#128203;</button>
+    <button class="btn" id="btnTouchMode" title="Toggle touch Scroll vs Drag mode" style="display:none">Scroll</button>
+    <button class="btn" id="btnFit" title="Toggle Fit / 1:1">Fit</button>
+    <select class="btn" id="selQuality" title="Stream JPEG Quality">
+      <option value="45">Q45</option>
+      <option value="65">Q65</option>
+      <option value="75" selected>Q75</option>
+      <option value="90">Q90</option>
+    </select>
+    <button class="btn" id="btnDownloads" title="Downloads" style="display:none">&#8681; <span id="dlCount">0</span></button>
+    <span class="status-pill" title="Connection status">
+      <span class="dot" id="statusDot"></span>
+      <span id="statusText">Connecting</span>
+    </span>
+  </div>
+
+  <div class="ime-bar" id="imeBar">
+    <input class="ime-input" id="imeBarInput" type="text" placeholder="Type text / Chinese / paste here, then press Enter or Send..." />
+    <button class="btn btn-primary" id="btnImeSend">Send</button>
+    <button class="btn" data-key="Enter">Enter</button>
+    <button class="btn" data-key="Backspace">Bksp</button>
+    <button class="btn" data-key="Tab">Tab</button>
+    <button class="btn" data-key="Escape">Esc</button>
+    <button class="btn" id="btnPastePrompt">Paste</button>
+  </div>
+
+  <div class="stage" id="stage">
+    <canvas id="screen" tabindex="0"></canvas>
+    <textarea id="imeProxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  </div>
+
+  <div class="drawer" id="downloadsDrawer"></div>
+  <div class="toast" id="toast"></div>
+
+  <!-- JS Dialog Modal -->
+  <div class="modal-backdrop" id="dialogModal">
+    <div class="modal">
+      <h3 id="dialogTitle">Dialog</h3>
+      <p id="dialogMessage"></p>
+      <input type="text" id="dialogPromptInput" style="display:none" />
+      <div class="modal-actions">
+        <button class="btn" id="dialogCancel">Cancel</button>
+        <button class="btn btn-primary" id="dialogOk">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- File Upload Modal -->
+  <div class="modal-backdrop" id="uploadModal">
+    <div class="modal">
+      <h3>Remote File Upload</h3>
+      <p>The page requested a file. Choose file(s) from this device to upload to the remote browser.</p>
+      <input type="file" id="uploadInput" style="margin-bottom:14px;width:100%" />
+      <div class="modal-actions">
+        <button class="btn" id="uploadCancel">Cancel</button>
+        <button class="btn btn-primary" id="uploadSubmit">Upload</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const tabsBar = document.getElementById('tabsBar');
+  const btnNewTab = document.getElementById('btnNewTab');
+  const btnBack = document.getElementById('btnBack');
+  const btnFwd = document.getElementById('btnFwd');
+  const btnReload = document.getElementById('btnReload');
+  const urlForm = document.getElementById('urlForm');
+  const urlInput = document.getElementById('urlInput');
+  const btnIme = document.getElementById('btnIme');
+  const imeBar = document.getElementById('imeBar');
+  const imeBarInput = document.getElementById('imeBarInput');
+  const btnImeSend = document.getElementById('btnImeSend');
+  const btnPastePrompt = document.getElementById('btnPastePrompt');
+  const btnClip = document.getElementById('btnClip');
+  const btnTouchMode = document.getElementById('btnTouchMode');
+  const btnFit = document.getElementById('btnFit');
+  const selQuality = document.getElementById('selQuality');
+  const btnDownloads = document.getElementById('btnDownloads');
+  const dlCount = document.getElementById('dlCount');
+  const downloadsDrawer = document.getElementById('downloadsDrawer');
+  const statusDot = document.getElementById('statusDot');
+  const statusText = document.getElementById('statusText');
+  const stage = document.getElementById('stage');
+  const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d');
+  const imeProxy = document.getElementById('imeProxy');
+  const toastEl = document.getElementById('toast');
+
+  const dialogModal = document.getElementById('dialogModal');
+  const dialogTitle = document.getElementById('dialogTitle');
+  const dialogMessage = document.getElementById('dialogMessage');
+  const dialogPromptInput = document.getElementById('dialogPromptInput');
+  const dialogCancel = document.getElementById('dialogCancel');
+  const dialogOk = document.getElementById('dialogOk');
+
+  const uploadModal = document.getElementById('uploadModal');
+  const uploadInput = document.getElementById('uploadInput');
+  const uploadCancel = document.getElementById('uploadCancel');
+  const uploadSubmit = document.getElementById('uploadSubmit');
+
+  let ws = null;
+  let reconnectDelay = 500;
+  let activeTabId = null;
+  let tabs = [];
+  let downloads = [];
+  let remotePlatform = 'linux';
+  let frameMeta = { width: 1440, height: 900 };
+  let isComposing = false;
+  let oneToOne = false;
+  let touchDragMode = false; // false = swipe scrolls page, true = swipe drags mouse
+  let activeDialogId = null;
+  let activeFileChooserId = null;
+  let frameTimes = [];
+  let rendering = false;
+  let pendingBlob = null;
+  let pendingMeta = null;
+  let toastTimer = null;
+
+  const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  if (isTouchDevice) {
+    btnTouchMode.style.display = 'inline-flex';
+  }
+
+  function showToast(msg, ms = 2200) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), ms);
+  }
+
+  function setStatus(state, text) {
+    statusDot.className = 'dot' + (state === 'ok' ? ' ok' : state === 'err' ? ' err' : '');
+    statusText.textContent = text;
+  }
+
+  function wsSend(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function renderTabs() {
+    tabsBar.querySelectorAll('.tab').forEach((n) => n.remove());
+    for (const t of tabs) {
+      const el = document.createElement('div');
+      el.className = 'tab' + (t.tabId === activeTabId ? ' active' : '');
+      el.title = `${t.tabId} — ${t.title || ''}\n${t.url || ''}`;
+
+      const idSpan = document.createElement('span');
+      idSpan.className = 'tab-id';
+      idSpan.textContent = t.tabId;
+      el.appendChild(idSpan);
+
+      if (t.owners && t.owners.length > 0) {
+        const ow = document.createElement('span');
+        ow.className = 'tab-owner';
+        ow.textContent = t.owners[0];
+        el.appendChild(ow);
+      }
+
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'tab-title';
+      titleSpan.textContent = t.title || t.url || 'about:blank';
+      el.appendChild(titleSpan);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'tab-close';
+      closeBtn.textContent = '\u00d7';
+      closeBtn.title = 'Close tab';
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        wsSend({ type: 'closeTab', tabId: t.tabId });
+      });
+      el.appendChild(closeBtn);
+
+      el.addEventListener('click', () => {
+        wsSend({ type: 'selectTab', tabId: t.tabId });
+      });
+
+      tabsBar.insertBefore(el, btnNewTab);
+    }
+
+    const cur = tabs.find((t) => t.tabId === activeTabId);
+    if (cur && document.activeElement !== urlInput) {
+      urlInput.value = cur.url || '';
+    }
+  }
+
+  function renderDownloads() {
+    if (!downloads.length) {
+      btnDownloads.style.display = 'none';
+      downloadsDrawer.classList.remove('open');
+      return;
+    }
+    btnDownloads.style.display = 'inline-flex';
+    dlCount.textContent = String(downloads.length);
+    downloadsDrawer.innerHTML = '';
+    for (const d of downloads) {
+      const row = document.createElement('div');
+      row.className = 'dl-item';
+      const name = document.createElement('span');
+      name.textContent = d.filename;
+      name.style.overflow = 'hidden';
+      name.style.textOverflow = 'ellipsis';
+      row.appendChild(name);
+      if (d.url) {
+        const a = document.createElement('a');
+        a.href = d.url;
+        a.download = d.filename;
+        a.textContent = 'Save';
+        row.appendChild(a);
+      } else {
+        const st = document.createElement('span');
+        st.style.color = '#8b949e';
+        st.textContent = d.state;
+        row.appendChild(st);
+      }
+      downloadsDrawer.appendChild(row);
+    }
+  }
+
+  async function paintNextFrame() {
+    if (rendering || !pendingBlob) return;
+    rendering = true;
+    const blob = pendingBlob;
+    const meta = pendingMeta;
+    pendingBlob = null;
+    pendingMeta = null;
+    try {
+      const bmp = await createImageBitmap(blob);
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      if (meta && meta.width && meta.height) {
+        frameMeta = meta;
+      }
+      const now = performance.now();
+      frameTimes.push(now);
+      frameTimes = frameTimes.filter((t) => now - t < 1500);
+      const fps = Math.round((frameTimes.length / 1.5));
+      setStatus('ok', `${frameMeta.width}x${frameMeta.height} · ${fps}fps`);
+    } catch {
+      // ignore decode error on truncated frame
+    } finally {
+      rendering = false;
+      if (pendingBlob) paintNextFrame();
+    }
+  }
+
+  function handleBinaryMessage(arrayBuffer) {
+    if (arrayBuffer.byteLength < 8) return;
+    const view = new DataView(arrayBuffer);
+    const metaLen = view.getUint32(0, false);
+    if (4 + metaLen >= arrayBuffer.byteLength) return;
+    const metaBytes = new Uint8Array(arrayBuffer, 4, metaLen);
+    let meta = null;
+    try {
+      meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    } catch {
+      return;
+    }
+    const jpegSlice = arrayBuffer.slice(4 + metaLen);
+    pendingMeta = meta;
+    pendingBlob = new Blob([jpegSlice], { type: 'image/jpeg' });
+    paintNextFrame();
+  }
+
+  function handleJsonMessage(msg) {
+    switch (msg.type) {
+      case 'hello':
+        remotePlatform = msg.remotePlatform || 'linux';
+        if (msg.quality) selQuality.value = String(msg.quality);
+        if (Array.isArray(msg.tabs)) {
+          tabs = msg.tabs;
+          renderTabs();
+        }
+        if (Array.isArray(msg.downloads)) {
+          downloads = msg.downloads;
+          renderDownloads();
+        }
+        break;
+      case 'tabs':
+        tabs = msg.tabs || [];
+        renderTabs();
+        break;
+      case 'activeTab':
+        activeTabId = msg.tabId;
+        renderTabs();
+        break;
+      case 'downloads':
+        downloads = msg.items || [];
+        renderDownloads();
+        showToast('Download updated');
+        break;
+      case 'clipboard':
+        if (msg.text) {
+          copyToLocalClipboard(msg.text);
+        } else {
+          showToast('No text selected in browser');
+        }
+        break;
+      case 'dialog':
+        activeDialogId = msg.id;
+        dialogTitle.textContent = `${(msg.dialogType || 'dialog').toUpperCase()} (${msg.tabId || ''})`;
+        dialogMessage.textContent = msg.message || '';
+        if (msg.dialogType === 'prompt') {
+          dialogPromptInput.style.display = 'block';
+          dialogPromptInput.value = msg.defaultValue || '';
+        } else {
+          dialogPromptInput.style.display = 'none';
+        }
+        dialogCancel.style.display = msg.dialogType === 'alert' ? 'none' : 'inline-flex';
+        dialogModal.classList.add('open');
+        if (msg.dialogType === 'prompt') dialogPromptInput.focus();
+        break;
+      case 'dialogClosed':
+        if (msg.id === activeDialogId) {
+          activeDialogId = null;
+          dialogModal.classList.remove('open');
+        }
+        break;
+      case 'filechooser':
+        activeFileChooserId = msg.id;
+        uploadInput.value = '';
+        uploadInput.multiple = Boolean(msg.isMultiple);
+        uploadModal.classList.add('open');
+        break;
+      case 'filechooserClosed':
+        if (msg.id === activeFileChooserId) {
+          activeFileChooserId = null;
+          uploadModal.classList.remove('open');
+        }
+        break;
+      case 'error':
+        showToast(`Error: ${msg.message}`, 3500);
+        break;
+    }
+  }
+
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const qs = activeTabId ? `?tab=${encodeURIComponent(activeTabId)}` : '';
+    setStatus('warn', 'Connecting...');
+    ws = new WebSocket(`${proto}//${location.host}/ws${qs}`);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      reconnectDelay = 500;
+      setStatus('ok', 'Connected');
+    };
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        handleBinaryMessage(ev.data);
+      } else {
+        try {
+          handleJsonMessage(JSON.parse(ev.data));
+        } catch {}
+      }
+    };
+    ws.onclose = (ev) => {
+      if (ev.code === 1008 || ev.code === 4401) {
+        location.reload();
+        return;
+      }
+      setStatus('err', 'Reconnecting...');
+      setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 1.5, 5000);
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch {}
+    };
+  }
+
+  // --- Coordinate Mapping ---
+  function clientToPageCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
+    const rx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ry = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    return {
+      x: Math.round(rx * (frameMeta.width || canvas.width || 1440)),
+      y: Math.round(ry * (frameMeta.height || canvas.height || 900)),
+    };
+  }
+
+  function cdpButtonName(button) {
+    if (button === 0) return 'left';
+    if (button === 1) return 'middle';
+    if (button === 2) return 'right';
+    return 'none';
+  }
+
+  function getModifiers(e) {
+    let m = 0;
+    if (e.altKey) m |= 1;
+    if (e.ctrlKey) m |= 2;
+    if (e.metaKey) m |= 4;
+    if (e.shiftKey) m |= 8;
+    return m;
+  }
+
+  // --- Desktop Mouse Events ---
+  let lastMoveSent = 0;
+  let mouseDownOnCanvas = false;
+
+  canvas.addEventListener('focus', () => {
+    if (!isTouchDevice) {
+      imeProxy.focus({ preventScroll: true });
+    }
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    mouseDownOnCanvas = true;
+    if (!isTouchDevice) {
+      imeProxy.focus({ preventScroll: true });
+    }
+    const { x, y } = clientToPageCoords(e.clientX, e.clientY);
+    wsSend({
+      type: 'mouse',
+      eventType: 'mousePressed',
+      x, y,
+      button: cdpButtonName(e.button),
+      buttons: e.buttons,
+      clickCount: e.detail || 1,
+      modifiers: getModifiers(e),
+    });
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (!mouseDownOnCanvas) return;
+    mouseDownOnCanvas = false;
+    const { x, y } = clientToPageCoords(e.clientX, e.clientY);
+    wsSend({
+      type: 'mouse',
+      eventType: 'mouseReleased',
+      x, y,
+      button: cdpButtonName(e.button),
+      buttons: e.buttons,
+      clickCount: e.detail || 1,
+      modifiers: getModifiers(e),
+    });
+  });
+
+  canvas.addEventListener('mousemove', (e) => {
+    const now = performance.now();
+    if (e.buttons === 0 && now - lastMoveSent < 25) return;
+    lastMoveSent = now;
+    const { x, y } = clientToPageCoords(e.clientX, e.clientY);
+    wsSend({
+      type: 'mouse',
+      eventType: 'mouseMoved',
+      x, y,
+      button: 'none',
+      buttons: e.buttons,
+      modifiers: getModifiers(e),
+    });
+  });
+
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const { x, y } = clientToPageCoords(e.clientX, e.clientY);
+    wsSend({
+      type: 'wheel',
+      x, y,
+      deltaX: Math.round(e.deltaX),
+      deltaY: Math.round(e.deltaY),
+      modifiers: getModifiers(e),
+    });
+  }, { passive: false });
+
+  // --- Mobile Touch Events (Tap = Click, Swipe = Wheel Scroll or Drag, Long-press = Right-Click) ---
+  let touchStart = null;
+  let touchMoved = false;
+  let longPressTimer = null;
+
+  canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    e.preventDefault();
+    const t = e.touches[0];
+    const pt = clientToPageCoords(t.clientX, t.clientY);
+    touchStart = { clientX: t.clientX, clientY: t.clientY, lastX: t.clientX, lastY: t.clientY, pt };
+    touchMoved = false;
+
+    if (touchDragMode) {
+      wsSend({ type: 'mouse', eventType: 'mouseMoved', x: pt.x, y: pt.y });
+      wsSend({ type: 'mouse', eventType: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
+    } else {
+      longPressTimer = setTimeout(() => {
+        if (!touchMoved && touchStart) {
+          touchMoved = true;
+          wsSend({ type: 'click', x: touchStart.pt.x, y: touchStart.pt.y, button: 'right', clickCount: 1 });
+          showToast('Right click');
+        }
+      }, 550);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (e) => {
+    if (!touchStart || e.touches.length !== 1) return;
+    e.preventDefault();
+    const t = e.touches[0];
+    const dx = t.clientX - touchStart.lastX;
+    const dy = t.clientY - touchStart.lastY;
+    if (Math.hypot(t.clientX - touchStart.clientX, t.clientY - touchStart.clientY) > 8) {
+      touchMoved = true;
+      clearTimeout(longPressTimer);
+    }
+    touchStart.lastX = t.clientX;
+    touchStart.lastY = t.clientY;
+
+    const pt = clientToPageCoords(t.clientX, t.clientY);
+    if (touchDragMode) {
+      wsSend({ type: 'mouse', eventType: 'mouseMoved', x: pt.x, y: pt.y, buttons: 1 });
+    } else if (touchMoved) {
+      wsSend({ type: 'wheel', x: pt.x, y: pt.y, deltaX: Math.round(-dx * 2), deltaY: Math.round(-dy * 2) });
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', (e) => {
+    if (!touchStart) return;
+    e.preventDefault();
+    clearTimeout(longPressTimer);
+    const t = e.changedTouches[0];
+    const pt = clientToPageCoords(t.clientX, t.clientY);
+    if (touchDragMode) {
+      wsSend({ type: 'mouse', eventType: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1 });
+    } else if (!touchMoved) {
+      wsSend({ type: 'click', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    }
+    touchStart = null;
+  }, { passive: false });
+
+  // --- Desktop Keyboard + IME + Copy/Paste ---
+  const SPECIAL_KEYS = {
+    Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46,
+    ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+    Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45,
+    ' ': 32,
+  };
+
+  function sendSpecialKey(key) {
+    const vk = SPECIAL_KEYS[key] || 0;
+    const code = key === ' ' ? 'Space' : key;
+    wsSend({ type: 'key', eventType: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk });
+    if (key === 'Enter') {
+      wsSend({ type: 'key', eventType: 'char', key, code, text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13 });
+    }
+    wsSend({ type: 'key', eventType: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+  }
+
+  function isLocalInputFocused() {
+    const ae = document.activeElement;
+    return ae && ae !== document.body && ae !== canvas && ae !== imeProxy;
+  }
+
+  imeProxy.addEventListener('compositionstart', () => {
+    isComposing = true;
+  });
+
+  imeProxy.addEventListener('compositionend', (e) => {
+    isComposing = false;
+    const text = e.data || imeProxy.value;
+    imeProxy.value = '';
+    if (text) {
+      wsSend({ type: 'insertText', text });
+    }
+  });
+
+  imeProxy.addEventListener('input', () => {
+    if (isComposing) return;
+    const text = imeProxy.value;
+    imeProxy.value = '';
+    if (text) {
+      wsSend({ type: 'insertText', text });
+    }
+  });
+
+  imeProxy.addEventListener('paste', (e) => {
+    const text = e.clipboardData?.getData('text/plain');
+    if (text) {
+      e.preventDefault();
+      wsSend({ type: 'insertText', text });
+      showToast(`Pasted ${text.length} chars`);
+    }
+  });
+
+  function mapEditingCommand(lowerKey, hasPrimaryMod, shiftKey) {
+    if (!hasPrimaryMod) return null;
+    if (lowerKey === 'a') return ['selectAll'];
+    if (lowerKey === 'c') return ['copy'];
+    if (lowerKey === 'x') return ['cut'];
+    if (lowerKey === 'z') return [shiftKey ? 'redo' : 'undo'];
+    if (lowerKey === 'y') return ['redo'];
+    return null;
+  }
+
+  function handleRemoteKeyDown(e) {
+    if (isLocalInputFocused()) return;
+    if (isComposing || e.isComposing || e.key === 'Process' || e.keyCode === 229) return;
+
+    const lower = (e.key || '').toLowerCase();
+    const isPrimaryMod = e.ctrlKey || e.metaKey;
+
+    // Let browser native paste event fire on imeProxy so Ctrl+V / Cmd+V works even over HTTP!
+    if (isPrimaryMod && lower === 'v') {
+      imeProxy.focus({ preventScroll: true });
+      return;
+    }
+
+    // Copy shortcut: trigger remote copy AND pull selection back to local clipboard
+    if (isPrimaryMod && lower === 'c') {
+      e.preventDefault();
+      const modBit = remotePlatform === 'darwin' ? 4 : 2;
+      wsSend({
+        type: 'key', eventType: 'rawKeyDown', key: 'c', code: 'KeyC',
+        windowsVirtualKeyCode: 67, modifiers: modBit, commands: ['copy'],
+      });
+      wsSend({
+        type: 'key', eventType: 'keyUp', key: 'c', code: 'KeyC',
+        windowsVirtualKeyCode: 67, modifiers: modBit,
+      });
+      wsSend({ type: 'copySelection' });
+      return;
+    }
+
+    // Printable single character without Ctrl/Meta/Alt -> let imeProxy handle via `input` / IME
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
+      if (document.activeElement === imeProxy) {
+        return;
+      }
+      e.preventDefault();
+      wsSend({ type: 'insertText', text: e.key });
+      return;
+    }
+
+    e.preventDefault();
+    let modifiers = getModifiers(e);
+    // Translate macOS Cmd to Linux Ctrl when controlling Linux Chrome (and vice versa)
+    if (e.metaKey && !e.ctrlKey && remotePlatform !== 'darwin') {
+      modifiers = (modifiers & ~4) | 2;
+    }
+    const commands = mapEditingCommand(lower, isPrimaryMod, e.shiftKey);
+    const vk = e.keyCode || SPECIAL_KEYS[e.key] || 0;
+
+    wsSend({
+      type: 'key',
+      eventType: e.key === ' ' ? 'keyDown' : 'rawKeyDown',
+      key: e.key,
+      code: e.code,
+      text: e.key === ' ' ? ' ' : undefined,
+      unmodifiedText: e.key === ' ' ? ' ' : undefined,
+      windowsVirtualKeyCode: vk,
+      modifiers,
+      autoRepeat: e.repeat,
+      commands: commands || undefined,
+    });
+    if (e.key === 'Enter') {
+      wsSend({
+        type: 'key', eventType: 'char', key: 'Enter', code: 'Enter',
+        text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13, modifiers,
+      });
+    }
+  }
+
+  function handleRemoteKeyUp(e) {
+    if (isLocalInputFocused()) return;
+    if (isComposing || e.isComposing || e.key === 'Process') return;
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && e.key !== ' ') return;
+    let modifiers = getModifiers(e);
+    if (e.metaKey && !e.ctrlKey && remotePlatform !== 'darwin') {
+      modifiers = (modifiers & ~4) | 2;
+    }
+    wsSend({
+      type: 'key',
+      eventType: 'keyUp',
+      key: e.key,
+      code: e.code,
+      windowsVirtualKeyCode: e.keyCode || SPECIAL_KEYS[e.key] || 0,
+      modifiers,
+    });
+  }
+
+  window.addEventListener('keydown', handleRemoteKeyDown);
+  window.addEventListener('keyup', handleRemoteKeyUp);
+
+  // --- Toolbar Controls ---
+  btnNewTab.addEventListener('click', () => wsSend({ type: 'newTab' }));
+  btnBack.addEventListener('click', () => wsSend({ type: 'back' }));
+  btnFwd.addEventListener('click', () => wsSend({ type: 'forward' }));
+  btnReload.addEventListener('click', () => wsSend({ type: 'reload' }));
+
+  urlForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const u = urlInput.value.trim();
+    if (u) {
+      wsSend({ type: 'navigate', url: u });
+      urlInput.blur();
+    }
+  });
+
+  btnIme.addEventListener('click', () => {
+    const open = imeBar.classList.toggle('open');
+    btnIme.classList.toggle('active', open);
+    if (open) imeBarInput.focus();
+  });
+
+  function flushImeBar() {
+    const text = imeBarInput.value;
+    if (text) {
+      wsSend({ type: 'insertText', text });
+      imeBarInput.value = '';
+    }
+  }
+
+  btnImeSend.addEventListener('click', () => {
+    flushImeBar();
+    imeBarInput.focus();
+  });
+
+  imeBarInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      if (imeBarInput.value) {
+        flushImeBar();
+      } else {
+        sendSpecialKey('Enter');
+      }
+    }
+  });
+
+  imeBar.querySelectorAll('[data-key]').forEach((b) => {
+    b.addEventListener('click', () => sendSpecialKey(b.getAttribute('data-key')));
+  });
+
+  btnPastePrompt.addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          wsSend({ type: 'insertText', text });
+          showToast(`Pasted ${text.length} chars`);
+          return;
+        }
+      }
+    } catch {}
+    const manual = prompt('Paste text to send to remote browser:');
+    if (manual) wsSend({ type: 'insertText', text: manual });
+  });
+
+  async function copyToLocalClipboard(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(`Copied ${text.length} chars`);
+        return;
+      }
+    } catch {}
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast(`Copied ${text.length} chars`);
+    } catch {
+      prompt('Copy selected text:', text);
+    } finally {
+      ta.remove();
+    }
+  }
+
+  btnClip.addEventListener('click', () => wsSend({ type: 'copySelection' }));
+
+  btnTouchMode.addEventListener('click', () => {
+    touchDragMode = !touchDragMode;
+    btnTouchMode.textContent = touchDragMode ? 'Drag' : 'Scroll';
+    btnTouchMode.classList.toggle('active', touchDragMode);
+    showToast(touchDragMode ? 'Touch mode: Drag (sliders/selection)' : 'Touch mode: Scroll');
+  });
+
+  btnFit.addEventListener('click', () => {
+    oneToOne = !oneToOne;
+    stage.classList.toggle('one-to-one', oneToOne);
+    btnFit.textContent = oneToOne ? '1:1' : 'Fit';
+    btnFit.classList.toggle('active', oneToOne);
+  });
+
+  selQuality.addEventListener('change', () => {
+    wsSend({ type: 'quality', quality: Number(selQuality.value) });
+  });
+
+  btnDownloads.addEventListener('click', () => {
+    downloadsDrawer.classList.toggle('open');
+  });
+
+  // --- Dialog Modal ---
+  dialogOk.addEventListener('click', () => {
+    if (!activeDialogId) return;
+    wsSend({
+      type: 'dialogResponse',
+      id: activeDialogId,
+      accept: true,
+      promptText: dialogPromptInput.style.display === 'none' ? undefined : dialogPromptInput.value,
+    });
+    activeDialogId = null;
+    dialogModal.classList.remove('open');
+  });
+
+  dialogCancel.addEventListener('click', () => {
+    if (!activeDialogId) return;
+    wsSend({ type: 'dialogResponse', id: activeDialogId, accept: false });
+    activeDialogId = null;
+    dialogModal.classList.remove('open');
+  });
+
+  // --- File Upload Modal ---
+  uploadCancel.addEventListener('click', () => {
+    if (activeFileChooserId) {
+      wsSend({ type: 'filechooserCancel', id: activeFileChooserId });
+      activeFileChooserId = null;
+    }
+    uploadModal.classList.remove('open');
+  });
+
+  uploadSubmit.addEventListener('click', async () => {
+    if (!activeFileChooserId || !uploadInput.files || uploadInput.files.length === 0) {
+      showToast('Please select a file first');
+      return;
+    }
+    uploadSubmit.disabled = true;
+    try {
+      const files = [];
+      for (const f of uploadInput.files) {
+        const buf = await f.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        files.push({ name: f.name, dataBase64: btoa(bin) });
+      }
+      const res = await fetch(`/api/upload?id=${encodeURIComponent(activeFileChooserId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      showToast(`Uploaded: ${(data.uploaded || []).join(', ')}`);
+      activeFileChooserId = null;
+      uploadModal.classList.remove('open');
+    } catch (err) {
+      showToast(`Upload failed: ${err.message}`, 3500);
+    } finally {
+      uploadSubmit.disabled = false;
+    }
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

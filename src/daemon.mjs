@@ -12,7 +12,9 @@ import {
   SNAPSHOT_DIR,
   SOCKET_PATH,
   STATE_DIR,
+  VIEWER_ENABLED,
 } from './config.mjs';
+import { startViewerServer } from './viewer.mjs';
 
 const MAX_LOG_ENTRIES = 200;
 const startedAt = Date.now();
@@ -20,6 +22,7 @@ const startedAt = Date.now();
 let browser = null;
 let context = null;
 let server = null;
+let viewer = null;
 let shuttingDown = false;
 let nextTabSeq = 1;
 
@@ -700,8 +703,19 @@ async function shutdown(signal, exitCode = 0) {
   shuttingDown = true;
   console.log(`[agent-browser-daemon] shutting down (${signal})...`);
 
+  if (viewer) {
+    try {
+      await viewer.close();
+    } catch {
+      // ignore
+    }
+    viewer = null;
+  }
   if (server) {
-    await new Promise((resolve) => server.close(() => resolve()));
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
   }
   try {
     if (fs.existsSync(SOCKET_PATH)) fs.unlinkSync(SOCKET_PATH);
@@ -757,6 +771,22 @@ async function main() {
     }
   });
 
+  if (VIEWER_ENABLED) {
+    try {
+      viewer = await startViewerServer({
+        browser,
+        context,
+        tabById,
+        idByTab,
+        registerPage,
+        listTabs,
+      });
+    } catch (err) {
+      console.error(`[agent-browser-daemon] Warning: remote viewer failed to start: ${err?.message || err}`);
+      viewer = null;
+    }
+  }
+
   server = http.createServer(async (req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/health') {
@@ -769,6 +799,7 @@ async function main() {
           tabsCount: liveTabs,
           sessionsCount: sessions.size,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          viewer: viewer ? viewer.getStatus() : { enabled: false },
         });
       }
 

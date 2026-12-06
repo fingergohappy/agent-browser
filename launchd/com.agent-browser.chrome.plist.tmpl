@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agent-browser.chrome</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@NODE_BIN@</string>
+    <string>@PROJECT_DIR@/src/chrome-launcher.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@PROJECT_DIR@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>@HOME_DIR@</string>
+    <key>PATH</key>
+    <string>@LAUNCHD_PATH@</string>
+    <key>AGENT_BROWSER_BIN</key>
+    <string>@CHROME_BIN@</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>@LOG_DIR@/chrome.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_DIR@/chrome.log</string>
+</dict>
+</plist>

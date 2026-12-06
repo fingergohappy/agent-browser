@@ -2,13 +2,17 @@
 Description=Agent Browser System Tray Icon
 PartOf=graphical-session.target
 After=graphical-session.target
+ConditionEnvironment=|DISPLAY
+ConditionEnvironment=|WAYLAND_DISPLAY
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
 WorkingDirectory=@PROJECT_DIR@
 ExecStart=/usr/bin/python3 @PROJECT_DIR@/tray/agent-browser-tray.py
 Restart=on-failure
-RestartSec=3
+RestartSec=5
 
 [Install]
 WantedBy=graphical-session.target

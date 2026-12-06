@@ -1,25 +1,31 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import {
   CDP_URL,
-  CHROME_UNIT,
-  DAEMON_UNIT,
+  CHROME_HEADLESS,
+  CONFIG_FILE,
   PROFILE_DIR,
   SOCKET_PATH,
-  TRAY_UNIT,
-  getSystemdEnv,
+  TOKEN_FILE,
+  VIEWER_ENABLED,
+  VIEWER_PORT,
+  ensureViewerToken,
+  getViewerToken,
   resolveSessionName,
+  resolveViewerBindHosts,
+  rotateViewerToken,
 } from './config.mjs';
 import {
+  followLogs,
   getHealth,
+  getServiceStates,
+  isAnyServiceActive,
   isCdpReady,
   notify,
+  restartDaemon,
   sendCommand,
-  startServiceViaSystemd,
-  systemctlUser,
-  unitIsActive,
-  unitState,
-  waitForHealth,
+  startChrome,
+  startService,
+  stopServices,
 } from './client.mjs';
 
 const VALUE_FLAGS = new Set([
@@ -56,6 +62,9 @@ const BOOL_FLAGS = new Set([
   '--force',
   '--clear',
   '--failed',
+  '--token',
+  '--rotate-token',
+  '--print-url',
   '--help',
   '-h',
 ]);
@@ -119,15 +128,17 @@ Global flags:
   --no-auto-start        Do not auto-start systemd service if stopped
   --notify               Send desktop notification on service actions
 
-Service commands (managed via systemd --user):
-  start                  Start Chrome + Daemon
+Service commands (managed via systemd --user on Linux, launchd on macOS):
+  start                  Start Chrome + Daemon (+ Remote Viewer)
   stop                   Stop Daemon + Chrome
   restart                Restart Chrome + Daemon
   restart-daemon         Restart Daemon only (preserves Chrome & login state)
-  chrome                 Start Chrome only (for manual login)
+  chrome                 Start Chrome only
   toggle                 Toggle service on/off (with desktop notification)
-  status                 Show Chrome, Daemon, Tray, CDP, and tab status
-  logs [chrome|daemon|tray]  Follow systemd user logs
+  status                 Show Chrome, Daemon, Viewer, Tray, CDP, and tab status
+  viewer [--print-url] [--token] [--rotate-token]
+                         Show remote viewer URLs / auth token / rotate token
+  logs [chrome|daemon|tray]  Follow service logs
 
 Tab & session commands:
   tabs                   List open tabs and session owners
@@ -171,56 +182,129 @@ function output(flags, data, formatter) {
 }
 
 async function cmdStatus(flags) {
-  const chromeState = unitState(CHROME_UNIT);
-  const daemonState = unitState(DAEMON_UNIT);
-  const trayState = unitState(TRAY_UNIT);
+  const states = getServiceStates();
   const cdp = await isCdpReady(800);
   const health = await getHealth(800);
 
   const info = {
     ok: true,
+    manager: states.manager,
+    headless: CHROME_HEADLESS,
     profile: PROFILE_DIR,
+    configFile: CONFIG_FILE,
     cdpUrl: CDP_URL,
     socket: SOCKET_PATH,
     units: {
-      chrome: chromeState,
-      daemon: daemonState,
-      tray: trayState,
+      chrome: states.chrome,
+      daemon: states.daemon,
+      tray: states.tray,
     },
     cdpReady: Boolean(cdp),
     browser: cdp?.Browser || null,
     daemon: health || null,
+    viewer: health?.viewer || {
+      enabled: VIEWER_ENABLED,
+      port: VIEWER_PORT,
+      hosts: resolveViewerBindHosts(),
+      tokenFile: TOKEN_FILE,
+    },
   };
 
   output(flags, info, () => {
+    console.log(`manager: ${info.manager} (headless=${info.headless ? 'new' : 'gui'})`);
     console.log(`profile: ${info.profile}`);
     console.log(`CDP:     ${info.cdpUrl} (${info.cdpReady ? `ready - ${info.browser}` : 'not ready'})`);
     console.log(`socket:  ${info.socket}`);
-    console.log(`Chrome:  ${chromeState}`);
+    console.log(`Chrome:  ${states.chrome}`);
     console.log(
-      `Daemon:  ${daemonState}` +
+      `Daemon:  ${states.daemon}` +
         (health ? ` (pid ${health.pid}, tabs: ${health.tabsCount}, sessions: ${health.sessionsCount})` : '')
     );
-    console.log(`Tray:    ${trayState}`);
+    if (info.viewer?.enabled) {
+      const urls = info.viewer.urls || (info.viewer.hosts || []).map((h) => `http://${h}:${info.viewer.port}/`);
+      const live = health?.viewer?.enabled ? `listening (${health.viewer.clientsCount} clients)` : 'configured (daemon stopped)';
+      console.log(`Viewer:  ${live} — ${urls.join(', ')}`);
+      console.log(`Token:   ${TOKEN_FILE} (run "agent-browser viewer --print-url" for login URL)`);
+    } else {
+      console.log('Viewer:  disabled');
+    }
+    console.log(`Tray:    ${states.tray}`);
+  });
+}
+
+async function cmdViewer(flags) {
+  if (flags['rotate-token']) {
+    const newToken = rotateViewerToken();
+    const out = {
+      ok: true,
+      rotated: true,
+      tokenFile: TOKEN_FILE,
+      ...(flags.token ? { token: newToken } : {}),
+    };
+    return output(flags, out, () => {
+      console.log(`Rotated viewer token at ${TOKEN_FILE}`);
+      if (flags.token) console.log(newToken);
+      console.log('Run "agent-browser restart-daemon" for the running viewer to pick up the new token.');
+    });
+  }
+
+  const health = await getHealth(800);
+  const token = flags['print-url'] || flags.token ? ensureViewerToken() : getViewerToken();
+  const hosts = health?.viewer?.hosts || resolveViewerBindHosts();
+  const port = health?.viewer?.port || VIEWER_PORT;
+  const urls = hosts.map((h) => `http://${h}:${port}/`);
+  const preferredHost = hosts.find((h) => h !== '127.0.0.1' && h !== '::1') || hosts[0] || '127.0.0.1';
+  const magicUrl = token ? `http://${preferredHost}:${port}/?token=${encodeURIComponent(token)}` : null;
+
+  if (flags.token && !flags.json) {
+    console.log(token);
+    return;
+  }
+  if (flags['print-url'] && !flags.json) {
+    console.log(magicUrl);
+    return;
+  }
+
+  const data = {
+    ok: true,
+    enabled: VIEWER_ENABLED,
+    running: Boolean(health?.viewer?.enabled),
+    port,
+    hosts,
+    urls,
+    tokenFile: TOKEN_FILE,
+    tokenConfigured: Boolean(token),
+    ...(flags.token ? { token } : {}),
+    ...(flags['print-url'] ? { magicUrl } : {}),
+  };
+
+  output(flags, data, () => {
+    console.log(`Viewer:  ${data.running ? 'running' : 'not running'} (enabled=${data.enabled})`);
+    for (const u of urls) {
+      console.log(`URL:     ${u}`);
+    }
+    console.log(`Token:   ${TOKEN_FILE}${data.tokenConfigured ? '' : ' (will be generated on start)'}`);
+    console.log('Tip:     run "agent-browser viewer --print-url" to print a one-click login URL.');
   });
 }
 
 async function cmdStart(flags) {
-  const health = await startServiceViaSystemd();
+  const health = await startService();
   if (flags.notify) {
     notify('Agent Browser 已启动', `Chrome + Daemon 就绪（当前 ${health.tabsCount} 个标签页）`);
   }
   output(flags, { ok: true, action: 'start', health }, () => {
-    console.log(`Agent Browser 已启动 (daemon pid ${health.pid}, tabs: ${health.tabsCount})`);
+    const vUrls = health?.viewer?.urls?.length ? `, viewer: ${health.viewer.urls.join(', ')}` : '';
+    console.log(`Agent Browser 已启动 (daemon pid ${health.pid}, tabs: ${health.tabsCount}${vUrls})`);
   });
 }
 
 async function cmdStop(flags) {
-  const res = systemctlUser(['stop', DAEMON_UNIT, CHROME_UNIT]);
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || '').trim();
-    if (flags.notify) notify('Agent Browser 停止失败', detail || 'systemctl error', 'critical');
-    throw new Error(`Failed to stop services: ${detail}`);
+  try {
+    await stopServices();
+  } catch (err) {
+    if (flags.notify) notify('Agent Browser 停止失败', err.message, 'critical');
+    throw err;
   }
   if (flags.notify) {
     notify('Agent Browser 已停止', 'Chrome 与 Daemon 均已关闭');
@@ -232,25 +316,23 @@ async function cmdStop(flags) {
 
 async function cmdRestart(flags) {
   await cmdStop({ ...flags, notify: false, json: false });
-  const health = await startServiceViaSystemd();
+  const health = await startService();
   if (flags.notify) {
     notify('Agent Browser 已重启', `Chrome + Daemon 就绪（${health.tabsCount} 个标签页）`);
   }
   output(flags, { ok: true, action: 'restart', health }, () => {
-    console.log(`Agent Browser 已重启 (daemon pid ${health.pid}, tabs: ${health.tabsCount})`);
+    const vUrls = health?.viewer?.urls?.length ? `, viewer: ${health.viewer.urls.join(', ')}` : '';
+    console.log(`Agent Browser 已重启 (daemon pid ${health.pid}, tabs: ${health.tabsCount}${vUrls})`);
   });
 }
 
 async function cmdRestartDaemon(flags) {
-  const res = systemctlUser(['restart', DAEMON_UNIT]);
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || '').trim();
-    if (flags.notify) notify('Daemon 重启失败', detail || 'systemctl error', 'critical');
-    throw new Error(`Failed to restart ${DAEMON_UNIT}: ${detail}`);
-  }
-  const health = await waitForHealth(20);
-  if (!health) {
-    throw new Error(`${DAEMON_UNIT} restarted but socket did not become healthy.`);
+  let health;
+  try {
+    health = await restartDaemon();
+  } catch (err) {
+    if (flags.notify) notify('Daemon 重启失败', err.message, 'critical');
+    throw err;
   }
   if (flags.notify) {
     notify('Daemon 已重启', `Chrome 登录态已保留（当前 ${health.tabsCount} 个标签页）`);
@@ -261,14 +343,14 @@ async function cmdRestartDaemon(flags) {
 }
 
 async function cmdChromeOnly(flags) {
-  const res = systemctlUser(['start', CHROME_UNIT]);
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || '').trim();
-    if (flags.notify) notify('Chrome 启动失败', detail || 'systemctl error', 'critical');
-    throw new Error(`Failed to start ${CHROME_UNIT}: ${detail}`);
+  try {
+    await startChrome();
+  } catch (err) {
+    if (flags.notify) notify('Chrome 启动失败', err.message, 'critical');
+    throw err;
   }
   if (flags.notify) {
-    notify('Agent Chrome 已启动', '仅启动浏览器（可手动登录），Daemon 未启动');
+    notify('Agent Chrome 已启动', '仅启动浏览器，Daemon 未启动');
   }
   output(flags, { ok: true, action: 'chrome', cdpUrl: CDP_URL }, () => {
     console.log(`Agent Chrome 已启动 (CDP: ${CDP_URL})`);
@@ -276,8 +358,7 @@ async function cmdChromeOnly(flags) {
 }
 
 async function cmdToggle(flags) {
-  const active = unitIsActive(CHROME_UNIT) || unitIsActive(DAEMON_UNIT);
-  if (active) {
+  if (isAnyServiceActive()) {
     await cmdStop({ ...flags, notify: true });
   } else {
     await cmdStart({ ...flags, notify: true });
@@ -285,17 +366,7 @@ async function cmdToggle(flags) {
 }
 
 function cmdLogs(target) {
-  let units = [CHROME_UNIT, DAEMON_UNIT];
-  if (target === 'chrome') units = [CHROME_UNIT];
-  else if (target === 'daemon') units = [DAEMON_UNIT];
-  else if (target === 'tray') units = [TRAY_UNIT];
-  else if (target && target !== 'all') {
-    throw new Error(`Unknown log target "${target}". Use: chrome, daemon, tray, or all.`);
-  }
-  const args = ['--user', '-n', '50', '-f'];
-  for (const u of units) args.push('-u', u);
-  const res = spawnSync('journalctl', args, { env: getSystemdEnv(), stdio: 'inherit' });
-  process.exit(res.status ?? 0);
+  followLogs(target);
 }
 
 export async function run(argv) {
@@ -312,6 +383,8 @@ export async function run(argv) {
   switch (cmd) {
     case 'status':
       return await cmdStatus(flags);
+    case 'viewer':
+      return await cmdViewer(flags);
     case 'start':
       return await cmdStart(flags);
     case 'stop':

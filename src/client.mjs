@@ -1,15 +1,29 @@
-import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
 import http from 'node:http';
+import { CDP_URL, SOCKET_PATH } from './config.mjs';
 import {
-  CDP_URL,
-  CHROME_UNIT,
-  DAEMON_UNIT,
-  LOCK_PATH,
-  SOCKET_PATH,
-  STATE_DIR,
-  getSystemdEnv,
-} from './config.mjs';
+  followLogs,
+  getServiceStates,
+  isAnyServiceActive,
+  notify,
+  restartDaemonOnly,
+  startChromeOnly,
+  startServices,
+  stopServices,
+  systemctlUser,
+  unitIsActive,
+  unitState,
+} from './service-manager.mjs';
+
+export {
+  followLogs,
+  getServiceStates,
+  isAnyServiceActive,
+  notify,
+  stopServices,
+  systemctlUser,
+  unitIsActive,
+  unitState,
+};
 
 export function requestUnix(method, reqPath, body = null, timeoutMs = 65000) {
   return new Promise((resolve, reject) => {
@@ -42,7 +56,7 @@ export function requestUnix(method, reqPath, body = null, timeoutMs = 65000) {
               return reject(err);
             }
             resolve(parsed);
-          } catch (e) {
+          } catch {
             reject(new Error(`Invalid daemon response (${res.statusCode}): ${text.slice(0, 300)}`));
           }
         });
@@ -77,37 +91,6 @@ export async function isCdpReady(timeoutMs = 1000) {
   }
 }
 
-export function systemctlUser(args, { inherit = false } = {}) {
-  const res = spawnSync('systemctl', ['--user', ...args], {
-    env: getSystemdEnv(),
-    encoding: 'utf8',
-    stdio: inherit ? 'inherit' : 'pipe',
-  });
-  return res;
-}
-
-export function unitIsActive(unit) {
-  const res = systemctlUser(['is-active', unit]);
-  return res.status === 0 && (res.stdout || '').trim() === 'active';
-}
-
-export function unitState(unit) {
-  const res = systemctlUser(['is-active', unit]);
-  return (res.stdout || res.stderr || 'unknown').trim() || 'unknown';
-}
-
-export function notify(title, body, urgency = 'normal') {
-  try {
-    spawnSync(
-      'notify-send',
-      ['-a', 'Agent Browser', '-i', 'agent-browser', '-u', urgency, title, body],
-      { env: getSystemdEnv(), stdio: 'ignore', timeout: 3000 }
-    );
-  } catch {
-    // best effort
-  }
-}
-
 export async function waitForHealth(maxSeconds = 20) {
   const deadline = Date.now() + maxSeconds * 1000;
   while (Date.now() < deadline) {
@@ -118,39 +101,20 @@ export async function waitForHealth(maxSeconds = 20) {
   return null;
 }
 
-export async function startServiceViaSystemd() {
-  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-
-  // Double-checked locking via flock so concurrent agents don't race on startup.
-  const lockCmd = [
-    LOCK_PATH,
-    'bash',
-    '-c',
-    `systemctl --user is-active --quiet ${DAEMON_UNIT} || systemctl --user start ${DAEMON_UNIT}`,
-  ];
-  const res = spawnSync('flock', lockCmd, {
-    env: getSystemdEnv(),
-    encoding: 'utf8',
-    stdio: 'pipe',
-  });
-
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || '').trim();
-    throw new Error(
-      `Failed to start ${DAEMON_UNIT} via systemd --user.${detail ? `\n${detail}` : ''}\n` +
-        `Check logs: journalctl --user -u ${CHROME_UNIT} -u ${DAEMON_UNIT} -n 30 --no-pager`
-    );
-  }
-
-  const health = await waitForHealth(20);
-  if (!health) {
-    throw new Error(
-      `${DAEMON_UNIT} started, but daemon socket ${SOCKET_PATH} did not become healthy in time.\n` +
-        `Check logs: journalctl --user -u ${DAEMON_UNIT} -n 30 --no-pager`
-    );
-  }
-  return health;
+export async function startService() {
+  return await startServices({ getHealth, isCdpReady, waitForHealth });
 }
+
+export async function restartDaemon() {
+  return await restartDaemonOnly({ isCdpReady, waitForHealth });
+}
+
+export async function startChrome() {
+  return await startChromeOnly({ isCdpReady });
+}
+
+// Backwards-compatible alias
+export const startServiceViaSystemd = startService;
 
 export async function ensureRunning({ autoStart = true } = {}) {
   const existing = await getHealth(1000);
@@ -160,7 +124,7 @@ export async function ensureRunning({ autoStart = true } = {}) {
     throw new Error('Agent Browser service is not running. Run "agent-browser start" first.');
   }
 
-  return await startServiceViaSystemd();
+  return await startService();
 }
 
 export async function sendCommand(command, { session, tab, args = {}, timeout, autoStart = true } = {}) {

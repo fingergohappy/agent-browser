@@ -6,20 +6,29 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
-import gi
+if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    print("[agent-browser-tray] No DISPLAY or WAYLAND_DISPLAY set; exiting cleanly.")
+    sys.exit(0)
 
-gi.require_version("Gtk", "3.0")
 try:
-    gi.require_version("AyatanaAppIndicator3", "0.1")
-    from gi.repository import AyatanaAppIndicator3 as AppIndicator3
-except (ValueError, ImportError):
-    gi.require_version("AppIndicator3", "0.1")
-    from gi.repository import AppIndicator3
+    import gi
 
-from gi.repository import GLib, Gtk
+    gi.require_version("Gtk", "3.0")
+    try:
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3 as AppIndicator3
+    except (ValueError, ImportError):
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3
+
+    from gi.repository import GLib, Gtk
+except Exception as exc:
+    print(f"[agent-browser-tray] GTK/AppIndicator unavailable ({exc}); exiting cleanly.")
+    sys.exit(0)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = PROJECT_DIR / "assets"
@@ -185,6 +194,10 @@ class AgentBrowserTray:
 
 
 def main():
+    ok, _ = Gtk.init_check([])
+    if not ok:
+        print("[agent-browser-tray] Cannot open display server; exiting cleanly.")
+        sys.exit(0)
     signal.signal(signal.SIGINT, lambda *_: Gtk.main_quit())
     signal.signal(signal.SIGTERM, lambda *_: Gtk.main_quit())
     AgentBrowserTray()

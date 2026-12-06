@@ -3,9 +3,12 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "Lightweight Playwright CDP daemon, CLI, systemd user services, tray icon, and Agent Skill for shared persistent Chrome.",
+  "description": "Lightweight Playwright CDP daemon, CLI, authenticated CDP remote viewer, Linux systemd & macOS launchd services, and Agent Skill for shared persistent Chrome.",
   "bin": {
     "agent-browser": "./bin/agent-browser"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "playwright-core": "1.65.2"

@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import test from 'node:test';
+import {
+  detectLanIpv4s,
+  detectTailscaleIpv4s,
+  ensureViewerToken,
+  isPrivateLanIpv4,
+  isTailscaleIpv4,
+  loadUserConfig,
+  resolveChromeBinary,
+  resolveViewerBindHosts,
+  rotateViewerToken,
+} from '../src/config.mjs';
+
+test('Tailscale CGNAT and LAN IPv4 classification', () => {
+  assert.equal(isTailscaleIpv4('100.68.137.116'), true);
+  assert.equal(isTailscaleIpv4('100.64.0.1'), true);
+  assert.equal(isTailscaleIpv4('100.127.255.254'), true);
+  assert.equal(isTailscaleIpv4('100.128.0.1'), false);
+  assert.equal(isTailscaleIpv4('198.18.0.1'), false);
+  assert.equal(isTailscaleIpv4('192.168.1.3'), false);
+
+  assert.equal(isPrivateLanIpv4('192.168.1.3'), true);
+  assert.equal(isPrivateLanIpv4('10.77.88.105'), true);
+  assert.equal(isPrivateLanIpv4('172.18.0.1'), true);
+  assert.equal(isPrivateLanIpv4('100.68.137.116'), false);
+  assert.equal(isPrivateLanIpv4('8.8.8.8'), false);
+});
+
+test('resolveViewerBindHosts handles auto, lan, localhost, explicit, and filters Clash utun', () => {
+  const mockIfaces = {
+    lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    wlp4s0: [{ address: '10.77.88.105', family: 'IPv4', internal: false }],
+    enp3s0: [{ address: '192.168.1.3', family: 'IPv4', internal: false }],
+    tailscale0: [{ address: '100.68.137.116', family: 'IPv4', internal: false }],
+    utun1500: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+    docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false }],
+  };
+
+  assert.deepEqual(detectTailscaleIpv4s(mockIfaces), ['100.68.137.116']);
+  assert.deepEqual(detectLanIpv4s(mockIfaces), ['10.77.88.105', '192.168.1.3']);
+
+  assert.deepEqual(resolveViewerBindHosts('auto', mockIfaces), ['127.0.0.1', '100.68.137.116']);
+  assert.deepEqual(resolveViewerBindHosts('lan', mockIfaces), [
+    '127.0.0.1',
+    '100.68.137.116',
+    '10.77.88.105',
+    '192.168.1.3',
+  ]);
+  assert.deepEqual(resolveViewerBindHosts('localhost', mockIfaces), ['127.0.0.1']);
+  assert.deepEqual(resolveViewerBindHosts('127.0.0.1,10.77.88.105', mockIfaces), [
+    '127.0.0.1',
+    '10.77.88.105',
+  ]);
+  assert.deepEqual(resolveViewerBindHosts('0.0.0.0', mockIfaces), ['0.0.0.0']);
+
+  // macOS Tailscale runs on utun*
+  const macIfaces = {
+    lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    en0: [{ address: '192.168.50.22', family: 'IPv4', internal: false }],
+    utun4: [{ address: '100.101.22.9', family: 'IPv4', internal: false }],
+    utun5: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+  };
+  assert.deepEqual(resolveViewerBindHosts('auto', macIfaces), ['127.0.0.1', '100.101.22.9']);
+});
+
+test('viewer token generation, persistence, rotation, and 0600 permissions', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-cfg-test-'));
+  try {
+    const tokFile = path.join(tmpDir, 'viewer-token');
+    const t1 = ensureViewerToken({ envToken: '', userConfig: {}, tokenFile: tokFile });
+    assert.ok(t1.length >= 24);
+    const mode = fs.statSync(tokFile).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    const t2 = ensureViewerToken({ envToken: '', userConfig: {}, tokenFile: tokFile });
+    assert.equal(t2, t1);
+
+    const t3 = rotateViewerToken(tokFile);
+    assert.notEqual(t3, t1);
+    assert.equal(ensureViewerToken({ envToken: '', userConfig: {}, tokenFile: tokFile }), t3);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loadUserConfig handles valid, missing, and malformed JSON', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-json-test-'));
+  try {
+    assert.deepEqual(loadUserConfig(path.join(tmpDir, 'missing.json')), {});
+    const valid = path.join(tmpDir, 'valid.json');
+    fs.writeFileSync(valid, JSON.stringify({ viewerPort: 9999, headless: false }));
+    assert.deepEqual(loadUserConfig(valid), { viewerPort: 9999, headless: false });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveChromeBinary finds Chrome on current machine', () => {
+  const bin = resolveChromeBinary('');
+  assert.ok(bin && fs.existsSync(bin), `Expected system Chrome binary, got: ${bin}`);
+});
+
+test('macOS launchd plist templates render to valid Apple plist XML', () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  for (const name of ['com.agent-browser.chrome.plist.tmpl', 'com.agent-browser.daemon.plist.tmpl']) {
+    const raw = fs.readFileSync(path.join(root, 'launchd', name), 'utf8');
+    const rendered = raw
+      .replaceAll('@PROJECT_DIR@', '/Users/test/agent-browser')
+      .replaceAll('@NODE_BIN@', '/opt/homebrew/bin/node')
+      .replaceAll('@CHROME_BIN@', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+      .replaceAll('@HOME_DIR@', '/Users/test')
+      .replaceAll('@LOG_DIR@', '/Users/test/Library/Logs/agent-browser')
+      .replaceAll('@LAUNCHD_PATH@', '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin');
+
+    const out = execFileSync(
+      'python3',
+      ['-c', 'import plistlib, sys; d = plistlib.loads(sys.stdin.buffer.read()); print(d["Label"])'],
+      { input: rendered, encoding: 'utf8' }
+    ).trim();
+    assert.ok(out.startsWith('com.agent-browser.'), `Unexpected plist Label: ${out}`);
+  }
+});

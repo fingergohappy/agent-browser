@@ -1,24 +1,150 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const HOME = os.homedir();
 export const UID = typeof process.getuid === 'function' ? process.getuid() : 1000;
-export const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR || `/run/user/${UID}`;
-export const STATE_DIR = path.join(RUNTIME_DIR, 'agent-browser');
-export const SOCKET_PATH = process.env.AGENT_BROWSER_SOCKET || path.join(STATE_DIR, 'daemon.sock');
+export const PLATFORM = process.platform;
+export const IS_MAC = PLATFORM === 'darwin';
+export const IS_LINUX = PLATFORM === 'linux';
+
+export const CONFIG_DIR =
+  process.env.AGENT_BROWSER_CONFIG_DIR || path.join(HOME, '.config', 'agent-browser');
+export const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
+export const TOKEN_FILE = path.join(CONFIG_DIR, 'viewer-token');
+
+export function loadUserConfig(configPath = CONFIG_FILE) {
+  try {
+    if (!fs.existsSync(configPath)) return {};
+    const raw = fs.readFileSync(configPath, 'utf8');
+    if (!raw.trim()) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (err) {
+    console.error(`[agent-browser] Warning: failed to parse ${configPath}: ${err.message}`);
+    return {};
+  }
+}
+
+export const USER_CONFIG = loadUserConfig();
+
+function parseBool(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  const s = String(value).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
+  if (['0', 'false', 'no', 'off'].includes(s)) return false;
+  return fallback;
+}
+
+function parsePort(value, fallback) {
+  const n = Number(value);
+  if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+  return fallback;
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function resolveRuntimeDir() {
+  if (process.env.XDG_RUNTIME_DIR) {
+    return process.env.XDG_RUNTIME_DIR;
+  }
+  if (IS_LINUX) {
+    const runUser = `/run/user/${UID}`;
+    if (fs.existsSync(runUser)) return runUser;
+    return path.join(os.tmpdir(), `agent-browser-rt-${UID}`);
+  }
+  // macOS: keep Unix socket path well below 104-byte sun_path limit.
+  const homeRun = path.join(HOME, '.cache', 'agent-browser', 'run');
+  if (Buffer.byteLength(path.join(homeRun, 'agent-browser', 'daemon.sock')) < 96) {
+    return homeRun;
+  }
+  return `/tmp/ab-${UID}`;
+}
+
+export const RUNTIME_DIR = resolveRuntimeDir();
+export const STATE_DIR = IS_LINUX
+  ? path.join(RUNTIME_DIR, 'agent-browser')
+  : RUNTIME_DIR;
+export const SOCKET_PATH =
+  process.env.AGENT_BROWSER_SOCKET ||
+  USER_CONFIG.socketPath ||
+  path.join(STATE_DIR, 'daemon.sock');
 export const LOCK_PATH = path.join(STATE_DIR, 'start.lock');
+export const LOCK_DIR = path.join(STATE_DIR, 'start.lock.d');
 
 export const CACHE_DIR = path.join(HOME, '.cache', 'agent-browser');
 export const SNAPSHOT_DIR = path.join(CACHE_DIR, 'snapshots');
 export const SCREENSHOT_DIR = path.join(CACHE_DIR, 'screenshots');
+export const DOWNLOAD_DIR =
+  process.env.AGENT_BROWSER_DOWNLOAD_DIR ||
+  USER_CONFIG.downloadDir ||
+  path.join(CACHE_DIR, 'downloads');
+export const UPLOAD_DIR = path.join(CACHE_DIR, 'uploads');
 
-export const PROFILE_DIR = process.env.AGENT_BROWSER_PROFILE || path.join(HOME, '.mcp-profiles', 'agent');
-export const CDP_PORT = Number(process.env.AGENT_BROWSER_CDP_PORT || 9222);
+export const PROFILE_DIR =
+  process.env.AGENT_BROWSER_PROFILE ||
+  USER_CONFIG.profileDir ||
+  path.join(HOME, '.mcp-profiles', 'agent');
+export const CDP_PORT = parsePort(
+  process.env.AGENT_BROWSER_CDP_PORT ?? USER_CONFIG.cdpPort,
+  9222
+);
 export const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
 
+export const CHROME_HEADLESS = parseBool(
+  process.env.AGENT_BROWSER_HEADLESS ?? USER_CONFIG.headless,
+  true
+);
+export const CHROME_WINDOW_SIZE = String(
+  process.env.AGENT_BROWSER_WINDOW_SIZE || USER_CONFIG.windowSize || '1440,900'
+).trim();
+export const CHROME_BIN =
+  process.env.AGENT_BROWSER_BIN || USER_CONFIG.chromeBin || '';
+export const CHROME_EXTRA_ARGS = (() => {
+  if (process.env.AGENT_BROWSER_CHROME_ARGS) {
+    return process.env.AGENT_BROWSER_CHROME_ARGS.split(/\s+/).filter(Boolean);
+  }
+  if (Array.isArray(USER_CONFIG.chromeArgs)) {
+    return USER_CONFIG.chromeArgs.map(String).filter(Boolean);
+  }
+  return [];
+})();
+
+export const VIEWER_ENABLED = parseBool(
+  process.env.AGENT_BROWSER_VIEWER_ENABLED ?? USER_CONFIG.viewerEnabled,
+  true
+);
+export const VIEWER_PORT = parsePort(
+  process.env.AGENT_BROWSER_VIEWER_PORT ?? USER_CONFIG.viewerPort,
+  9223
+);
+export const VIEWER_HOST_SPEC =
+  process.env.AGENT_BROWSER_VIEWER_HOST ?? USER_CONFIG.viewerHosts ?? 'auto';
+export const VIEWER_QUALITY = clampInt(
+  process.env.AGENT_BROWSER_VIEWER_QUALITY ?? USER_CONFIG.viewerQuality,
+  20,
+  95,
+  75
+);
+
+// Linux systemd unit names
 export const CHROME_UNIT = 'agent-browser-chrome.service';
 export const DAEMON_UNIT = 'agent-browser-daemon.service';
 export const TRAY_UNIT = 'agent-browser-tray.service';
+
+// macOS launchd labels & paths
+export const CHROME_LABEL = 'com.agent-browser.chrome';
+export const DAEMON_LABEL = 'com.agent-browser.daemon';
+export const LAUNCH_AGENTS_DIR = path.join(HOME, 'Library', 'LaunchAgents');
+export const CHROME_PLIST = path.join(LAUNCH_AGENTS_DIR, `${CHROME_LABEL}.plist`);
+export const DAEMON_PLIST = path.join(LAUNCH_AGENTS_DIR, `${DAEMON_LABEL}.plist`);
+export const MAC_LOG_DIR = path.join(HOME, 'Library', 'Logs', 'agent-browser');
 
 export const DEFAULT_ACTION_TIMEOUT = 15000;
 export const DEFAULT_NAV_TIMEOUT = 60000;
@@ -46,4 +172,199 @@ export function resolveSessionName(explicit) {
     return `pane-${raw}`;
   }
   return 'default';
+}
+
+export function isTailscaleIpv4(address) {
+  if (typeof address !== 'string') return false;
+  const parts = address.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  // Tailscale uses CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
+export function isPrivateLanIpv4(address) {
+  if (typeof address !== 'string') return false;
+  const parts = address.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  return false;
+}
+
+export function detectTailscaleIpv4s(ifaces = os.networkInterfaces()) {
+  const preferred = [];
+  const fallback = [];
+  for (const [name, entries] of Object.entries(ifaces || {})) {
+    for (const entry of entries || []) {
+      const fam = entry.family === 'IPv4' || entry.family === 4;
+      if (!fam || entry.internal) continue;
+      if (!isTailscaleIpv4(entry.address)) continue;
+      if (/^(tailscale|utun|wg)/i.test(name)) {
+        preferred.push(entry.address);
+      } else {
+        fallback.push(entry.address);
+      }
+    }
+  }
+  return [...new Set(preferred.length > 0 ? preferred : fallback)];
+}
+
+export function detectLanIpv4s(ifaces = os.networkInterfaces()) {
+  const result = [];
+  for (const [name, entries] of Object.entries(ifaces || {})) {
+    if (/^(lo|docker|br-|veth|virbr|utun|tailscale|tun|tap)/i.test(name)) continue;
+    for (const entry of entries || []) {
+      const fam = entry.family === 'IPv4' || entry.family === 4;
+      if (!fam || entry.internal) continue;
+      if (isPrivateLanIpv4(entry.address)) {
+        result.push(entry.address);
+      }
+    }
+  }
+  return [...new Set(result)];
+}
+
+export function resolveViewerBindHosts(spec = VIEWER_HOST_SPEC, ifaces = os.networkInterfaces()) {
+  let rawTokens = [];
+  if (Array.isArray(spec)) {
+    rawTokens = spec.map((s) => String(s).trim()).filter(Boolean);
+  } else if (typeof spec === 'string') {
+    rawTokens = spec
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  if (rawTokens.length === 0) {
+    rawTokens = ['auto'];
+  }
+
+  const hosts = [];
+  for (const tok of rawTokens) {
+    const low = tok.toLowerCase();
+    if (low === 'auto' || low === 'tailscale') {
+      hosts.push('127.0.0.1', ...detectTailscaleIpv4s(ifaces));
+    } else if (low === 'lan') {
+      hosts.push('127.0.0.1', ...detectTailscaleIpv4s(ifaces), ...detectLanIpv4s(ifaces));
+    } else if (low === 'localhost' || low === 'loopback') {
+      hosts.push('127.0.0.1');
+    } else {
+      hosts.push(tok);
+    }
+  }
+
+  const deduped = [...new Set(hosts)];
+  if (deduped.includes('0.0.0.0')) {
+    return ['0.0.0.0'];
+  }
+  return deduped.length > 0 ? deduped : ['127.0.0.1'];
+}
+
+export function getViewerToken({
+  envToken = process.env.AGENT_BROWSER_VIEWER_TOKEN,
+  userConfig = USER_CONFIG,
+  tokenFile = TOKEN_FILE,
+} = {}) {
+  if (envToken && String(envToken).trim()) {
+    return String(envToken).trim();
+  }
+  if (userConfig?.viewerToken && String(userConfig.viewerToken).trim()) {
+    return String(userConfig.viewerToken).trim();
+  }
+  try {
+    if (fs.existsSync(tokenFile)) {
+      const content = fs.readFileSync(tokenFile, 'utf8').trim();
+      if (content) return content;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function generateViewerToken() {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
+export function writeViewerToken(token, tokenFile = TOKEN_FILE) {
+  const dir = path.dirname(tokenFile);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(tokenFile, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(tokenFile, 0o600);
+  } catch {
+    // ignore
+  }
+  return token;
+}
+
+export function ensureViewerToken(opts = {}) {
+  const existing = getViewerToken(opts);
+  if (existing) return existing;
+  const token = generateViewerToken();
+  return writeViewerToken(token, opts.tokenFile || TOKEN_FILE);
+}
+
+export function rotateViewerToken(tokenFile = TOKEN_FILE) {
+  const token = generateViewerToken();
+  return writeViewerToken(token, tokenFile);
+}
+
+export function resolveChromeBinary(override = CHROME_BIN, platform = PLATFORM) {
+  if (override && fs.existsSync(override)) {
+    return override;
+  }
+
+  const candidates =
+    platform === 'darwin'
+      ? [
+          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+          '/Applications/Chromium.app/Contents/MacOS/Chromium',
+          '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+          '/opt/homebrew/bin/chromium',
+          '/usr/local/bin/chromium',
+        ]
+      : [
+          '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/opt/google/chrome/chrome',
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+          '/snap/bin/chromium',
+        ];
+
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // keep trying
+    }
+  }
+
+  // Fallback: search PATH
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const names =
+    platform === 'darwin'
+      ? ['google-chrome', 'chromium']
+      : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const full = path.join(dir, name);
+      try {
+        fs.accessSync(full, fs.constants.X_OK);
+        return full;
+      } catch {
+        // keep trying
+      }
+    }
+  }
+
+  return null;
 }
