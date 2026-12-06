@@ -299,3 +299,100 @@ test('Remote HTTP CLI handles screenshot, snapshot (--out & truncation), upload,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+
+test('Multi-remote CLI supports remotes probing, --remote/-r override, and use switcher', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-multi-rpc-'));
+  const cfgDir = path.join(tmpDir, 'cfg');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const tok1 = path.join(cfgDir, 'token-r1');
+  const tok2 = path.join(cfgDir, 'token-r2');
+  fs.writeFileSync(tok1, 'secret-r1-alpha\n', { mode: 0o600 });
+  fs.writeFileSync(tok2, 'secret-r2-beta\n', { mode: 0o600 });
+
+  const rpc1 = await startRpcServer({
+    hostSpec: '127.0.0.1',
+    port: 0,
+    tokenFile: tok1,
+    handleHealth: () => ({ ok: true, connected: true, pid: 1001, hostname: 'host-r1', tabsCount: 1, sessionsCount: 1, uptimeSec: 5, cdpUrl: 'http://127.0.0.1:9222' }),
+    handleCommand: async (body) => ({ ok: true, server: 'r1', tabs: [{ tabId: 't1', owners: [body.session], url: 'https://r1.test', title: 'R1' }], ownedTabs: ['t1'], currentTab: 't1' }),
+  });
+  const rpc2 = await startRpcServer({
+    hostSpec: '127.0.0.1',
+    port: 0,
+    tokenFile: tok2,
+    handleHealth: () => ({ ok: true, connected: true, pid: 2002, hostname: 'host-r2', tabsCount: 2, sessionsCount: 1, uptimeSec: 9, cdpUrl: 'http://127.0.0.1:9225' }),
+    handleCommand: async (body) => ({ ok: true, server: 'r2', tabs: [{ tabId: 't2', owners: [body.session], url: 'https://r2.test', title: 'R2' }], ownedTabs: ['t2'], currentTab: 't2' }),
+  });
+
+  try {
+    const url1 = `http://127.0.0.1:${rpc1.port}`;
+    const url2 = `http://127.0.0.1:${rpc2.port}`;
+    fs.writeFileSync(
+      path.join(cfgDir, 'config.json'),
+      JSON.stringify({
+        mode: 'remote',
+        defaultRemote: 'r1',
+        remotes: {
+          r1: { url: url1, tokenFile: tok1 },
+          r2: { url: url2, tokenFile: tok2 },
+        },
+      }),
+      { mode: 0o600 }
+    );
+
+    const env = {
+      ...process.env,
+      AGENT_BROWSER_CONFIG_DIR: cfgDir,
+      AGENT_BROWSER_REMOTE: '',
+      AGENT_BROWSER_REMOTE_URL: '',
+      AGENT_BROWSER_REMOTE_TOKEN: '',
+      AGENT_BROWSER_REMOTE_TOKEN_FILE: '',
+      AGENT_BROWSER_MODE: '',
+    };
+
+    // 1. remotes --json probes both servers and marks r1 default
+    const remRes = await execFileAsync(process.execPath, [BIN_PATH, 'remotes', '--json'], { env });
+    const remJson = JSON.parse(remRes.stdout);
+    assert.equal(remJson.defaultTarget, 'r1');
+    assert.equal(remJson.remotes.length, 2);
+    assert.equal(remJson.remotes[0].name, 'r1');
+    assert.equal(remJson.remotes[0].reachable, true);
+    assert.equal(remJson.remotes[0].isDefault, true);
+    assert.equal(remJson.remotes[1].name, 'r2');
+    assert.equal(remJson.remotes[1].reachable, true);
+    assert.equal(remJson.remotes[1].isDefault, false);
+
+    // 2. status defaults to r1
+    const st1 = JSON.parse((await execFileAsync(process.execPath, [BIN_PATH, 'status', '--json'], { env })).stdout);
+    assert.equal(st1.remoteName, 'r1');
+    assert.equal(st1.daemon.hostname, 'host-r1');
+
+    // 3. --remote r2 and -r r2 hit r2 with tok2
+    const st2 = JSON.parse((await execFileAsync(process.execPath, [BIN_PATH, '--remote', 'r2', 'status', '--json'], { env })).stdout);
+    assert.equal(st2.remoteName, 'r2');
+    assert.equal(st2.daemon.hostname, 'host-r2');
+
+    const tabs2 = JSON.parse((await execFileAsync(process.execPath, [BIN_PATH, '-r', 'r2', 'tabs', '--json'], { env })).stdout);
+    assert.equal(tabs2.server, 'r2');
+    assert.equal(tabs2.tabs[0].url, 'https://r2.test');
+
+    // 4. use r2 switches default cleanly
+    const useR2 = JSON.parse((await execFileAsync(process.execPath, [BIN_PATH, 'use', 'r2', '--json'], { env })).stdout);
+    assert.equal(useR2.defaultRemote, 'r2');
+    const stAfterUse = JSON.parse((await execFileAsync(process.execPath, [BIN_PATH, 'status', '--json'], { env })).stdout);
+    assert.equal(stAfterUse.remoteName, 'r2');
+    assert.equal(stAfterUse.daemon.hostname, 'host-r2');
+
+    // 5. use local switches mode to local while keeping remotes intact
+    const useLocal = JSON.parse((await execFileAsync(process.execPath, [BIN_PATH, 'use', 'local', '--json'], { env })).stdout);
+    assert.equal(useLocal.mode, 'local');
+    const saved = JSON.parse(fs.readFileSync(path.join(cfgDir, 'config.json'), 'utf8'));
+    assert.equal(saved.mode, 'local');
+    assert.ok(saved.remotes.r1 && saved.remotes.r2);
+  } finally {
+    await rpc1.close();
+    await rpc2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

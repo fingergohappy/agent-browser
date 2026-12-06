@@ -28,11 +28,20 @@ import {
   getSystemdEnv,
 } from './config.mjs';
 
-function remoteHttpServiceError() {
+function remoteHttpServiceError(remoteUrl = REMOTE_URL) {
   return new Error(
-    `agent-browser is configured in remote HTTP mode (${REMOTE_URL}); no local Chrome, tunnel, or daemon services are needed. ` +
-      `Manage Chrome & Daemon on the remote browser host (e.g. via the macOS menu bar tray).`
+    `agent-browser is configured in remote HTTP mode (${remoteUrl}); no local Chrome, tunnel, or daemon services are needed. ` +
+      `Manage Chrome & Daemon on the remote browser host (e.g. via the macOS menu bar tray), or pass "--remote local" to manage local services.`
   );
+}
+
+function resolveTargetFlags(target) {
+  return {
+    isHttpRemote: target?.isHttpRemote ?? IS_HTTP_REMOTE,
+    isRemoteMode: target?.isRemoteMode ?? IS_REMOTE_MODE,
+    mode: target?.mode ?? MODE,
+    remoteUrl: target?.remoteUrl ?? REMOTE_URL,
+  };
 }
 
 function isPidAlive(pid) {
@@ -233,24 +242,25 @@ export function notify(title, body, urgency = 'normal') {
   }
 }
 
-export function getServiceStates() {
-  if (IS_HTTP_REMOTE) {
+export function getServiceStates(target = null) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) {
     return {
       manager: 'none (remote-http)',
-      mode: MODE,
+      mode: t.mode,
       transport: 'http',
-      chrome: `remote (${REMOTE_URL})`,
+      chrome: `remote (${t.remoteUrl})`,
       tunnel: 'n/a',
-      daemon: `remote (${REMOTE_URL})`,
+      daemon: `remote (${t.remoteUrl})`,
       tray: 'n/a',
     };
   }
   if (IS_LINUX) {
     return {
       manager: 'systemd',
-      mode: MODE,
-      chrome: IS_REMOTE_MODE ? `remote (${TUNNEL_HOST || CDP_URL})` : unitState(CHROME_UNIT),
-      tunnel: IS_REMOTE_MODE && TUNNEL_HOST ? unitState(TUNNEL_UNIT) : 'n/a',
+      mode: t.mode,
+      chrome: t.isRemoteMode ? `remote (${TUNNEL_HOST || CDP_URL})` : unitState(CHROME_UNIT),
+      tunnel: t.isRemoteMode && TUNNEL_HOST ? unitState(TUNNEL_UNIT) : 'n/a',
       daemon: unitState(DAEMON_UNIT),
       tray: unitState(TRAY_UNIT),
     };
@@ -258,8 +268,8 @@ export function getServiceStates() {
   if (IS_MAC) {
     return {
       manager: 'launchd',
-      mode: MODE,
-      chrome: IS_REMOTE_MODE ? `remote (${TUNNEL_HOST || CDP_URL})` : launchdJobInfo(CHROME_LABEL).state,
+      mode: t.mode,
+      chrome: t.isRemoteMode ? `remote (${TUNNEL_HOST || CDP_URL})` : launchdJobInfo(CHROME_LABEL).state,
       tunnel: 'n/a',
       daemon: launchdJobInfo(DAEMON_LABEL).state,
       tray: launchdJobInfo(TRAY_LABEL).state,
@@ -267,7 +277,7 @@ export function getServiceStates() {
   }
   return {
     manager: PLATFORM,
-    mode: MODE,
+    mode: t.mode,
     chrome: 'unsupported',
     tunnel: 'n/a',
     daemon: 'unsupported',
@@ -275,16 +285,17 @@ export function getServiceStates() {
   };
 }
 
-export function isAnyServiceActive() {
-  if (IS_HTTP_REMOTE) return false;
+export function isAnyServiceActive(target = null) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) return false;
   if (IS_LINUX) {
-    if (IS_REMOTE_MODE) {
+    if (t.isRemoteMode) {
       return unitIsActive(DAEMON_UNIT) || (Boolean(TUNNEL_HOST) && unitIsActive(TUNNEL_UNIT));
     }
     return unitIsActive(CHROME_UNIT) || unitIsActive(DAEMON_UNIT);
   }
   if (IS_MAC) {
-    if (IS_REMOTE_MODE) return launchdJobInfo(DAEMON_LABEL).running;
+    if (t.isRemoteMode) return launchdJobInfo(DAEMON_LABEL).running;
     return launchdJobInfo(CHROME_LABEL).running || launchdJobInfo(DAEMON_LABEL).running;
   }
   return false;
@@ -300,14 +311,15 @@ export async function waitForCdp(isCdpReady, maxSeconds = 20) {
   return null;
 }
 
-export async function restartTunnelOnly({ isCdpReady }) {
-  if (IS_HTTP_REMOTE) {
-    throw remoteHttpServiceError();
+export async function restartTunnelOnly({ isCdpReady, target = null }) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) {
+    throw remoteHttpServiceError(t.remoteUrl);
   }
   if (!IS_LINUX) {
     throw new Error('systemd SSH tunnel management is only supported on Linux.');
   }
-  if (!IS_REMOTE_MODE || !TUNNEL_HOST) {
+  if (!t.isRemoteMode || !TUNNEL_HOST) {
     throw new Error('SSH tunnel is not configured. Set "mode": "remote" and "tunnelHost" in config.json.');
   }
   const res = systemctlUser(['restart', TUNNEL_UNIT]);
@@ -326,11 +338,12 @@ export async function restartTunnelOnly({ isCdpReady }) {
   return cdp;
 }
 
-export async function startChromeOnly({ isCdpReady }) {
-  if (IS_HTTP_REMOTE) {
-    throw remoteHttpServiceError();
+export async function startChromeOnly({ isCdpReady, target = null }) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) {
+    throw remoteHttpServiceError(t.remoteUrl);
   }
-  if (IS_REMOTE_MODE) {
+  if (t.isRemoteMode) {
     throw new Error(
       `agent-browser is in remote mode (${TUNNEL_HOST || CDP_URL}); Chrome runs on the remote host, not locally.\n` +
         (TUNNEL_HOST ? `To start Chrome on ${TUNNEL_HOST}: ssh ${TUNNEL_HOST} 'agent-browser chrome'` : '')
@@ -360,16 +373,17 @@ export async function startChromeOnly({ isCdpReady }) {
   throw new Error(`Unsupported platform: ${PLATFORM}`);
 }
 
-export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
-  if (IS_HTTP_REMOTE) {
-    throw remoteHttpServiceError();
+export async function startServices({ getHealth, isCdpReady, waitForHealth, target = null }) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) {
+    throw remoteHttpServiceError(t.remoteUrl);
   }
   return await withStartLock(async () => {
     const existing = await getHealth(800);
     if (existing && existing.connected) return existing;
 
     if (IS_LINUX) {
-      if (IS_REMOTE_MODE) {
+      if (t.isRemoteMode) {
         if (TUNNEL_HOST) {
           const tRes = systemctlUser(['start', TUNNEL_UNIT]);
           if (tRes.status !== 0) {
@@ -425,8 +439,8 @@ export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
     }
 
     if (IS_MAC) {
-      if (!IS_REMOTE_MODE && !(await isCdpReady(800))) {
-        await startChromeOnly({ isCdpReady });
+      if (!t.isRemoteMode && !(await isCdpReady(800))) {
+        await startChromeOnly({ isCdpReady, target });
       }
       ensureLaunchdStarted(DAEMON_LABEL, DAEMON_PLIST);
       const health = await waitForHealth(20);
@@ -443,12 +457,13 @@ export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
   });
 }
 
-export async function stopServices() {
-  if (IS_HTTP_REMOTE) {
-    throw remoteHttpServiceError();
+export async function stopServices(target = null) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) {
+    throw remoteHttpServiceError(t.remoteUrl);
   }
   if (IS_LINUX) {
-    const units = IS_REMOTE_MODE
+    const units = t.isRemoteMode
       ? [DAEMON_UNIT, ...(TUNNEL_HOST ? [TUNNEL_UNIT] : [])]
       : [DAEMON_UNIT, CHROME_UNIT];
     const res = systemctlUser(['stop', ...units]);
@@ -461,7 +476,7 @@ export async function stopServices() {
 
   if (IS_MAC) {
     bootoutLaunchd(DAEMON_LABEL);
-    if (!IS_REMOTE_MODE) {
+    if (!t.isRemoteMode) {
       bootoutLaunchd(CHROME_LABEL);
     }
     await new Promise((r) => setTimeout(r, 400));
@@ -471,12 +486,13 @@ export async function stopServices() {
   throw new Error(`Unsupported platform: ${PLATFORM}`);
 }
 
-export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
-  if (IS_HTTP_REMOTE) {
-    throw remoteHttpServiceError();
+export async function restartDaemonOnly({ isCdpReady, waitForHealth, target = null }) {
+  const t = resolveTargetFlags(target);
+  if (t.isHttpRemote) {
+    throw remoteHttpServiceError(t.remoteUrl);
   }
   if (IS_LINUX) {
-    if (IS_REMOTE_MODE && TUNNEL_HOST && !unitIsActive(TUNNEL_UNIT)) {
+    if (t.isRemoteMode && TUNNEL_HOST && !unitIsActive(TUNNEL_UNIT)) {
       systemctlUser(['start', TUNNEL_UNIT]);
       await waitForCdp(isCdpReady, 10);
     }
@@ -493,8 +509,8 @@ export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
   }
 
   if (IS_MAC) {
-    if (!IS_REMOTE_MODE && !(await isCdpReady(800))) {
-      await startChromeOnly({ isCdpReady });
+    if (!t.isRemoteMode && !(await isCdpReady(800))) {
+      await startChromeOnly({ isCdpReady, target });
     }
     ensureLaunchdStarted(DAEMON_LABEL, DAEMON_PLIST, { restart: true });
     const health = await waitForHealth(20);
@@ -507,12 +523,13 @@ export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
   throw new Error(`Unsupported platform: ${PLATFORM}`);
 }
 
-export function followLogs(target) {
-  if (IS_HTTP_REMOTE) {
-    throw remoteHttpServiceError();
+export function followLogs(target, remoteTarget = null) {
+  const t = resolveTargetFlags(remoteTarget);
+  if (t.isHttpRemote) {
+    throw remoteHttpServiceError(t.remoteUrl);
   }
   if (IS_LINUX) {
-    let units = IS_REMOTE_MODE
+    let units = t.isRemoteMode
       ? [TUNNEL_UNIT, DAEMON_UNIT]
       : [CHROME_UNIT, DAEMON_UNIT];
     if (target === 'chrome') units = [CHROME_UNIT];

@@ -136,15 +136,72 @@ export const RPC_PORT = parsePort(
 );
 export const RPC_HOST_SPEC =
   process.env.AGENT_BROWSER_RPC_HOST || USER_CONFIG.rpcHosts || 'auto';
-export const REMOTE_URL = String(
-  process.env.AGENT_BROWSER_REMOTE_URL || USER_CONFIG.remoteUrl || ''
-)
-  .trim()
-  .replace(/\/+$/, '');
-export const REMOTE_TOKEN_FILE =
-  process.env.AGENT_BROWSER_REMOTE_TOKEN_FILE ||
-  USER_CONFIG.remoteTokenFile ||
-  RPC_TOKEN_FILE;
+export function expandHome(filePath, homeDir = HOME) {
+  if (!filePath || typeof filePath !== 'string') return filePath;
+  const trimmed = filePath.trim();
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+export function saveUserConfig(nextConfig, configPath = CONFIG_FILE) {
+  const dir = path.dirname(configPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  try {
+    fs.chmodSync(configPath, 0o600);
+  } catch {
+    // ignore
+  }
+  return nextConfig;
+}
+
+export function normalizeRemotes(
+  userConfig = USER_CONFIG,
+  { defaultTokenFile = RPC_TOKEN_FILE, homeDir = HOME } = {}
+) {
+  const raw = userConfig?.remotes;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out = {};
+  for (const [rawName, val] of Object.entries(raw)) {
+    const name = String(rawName || '').trim();
+    if (!name || name === 'local') continue;
+    let url = '';
+    let tokenFile = defaultTokenFile;
+    let token = null;
+    let description = '';
+    if (typeof val === 'string') {
+      url = val.trim().replace(/\/+$/, '');
+    } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+      url = String(val.url || '').trim().replace(/\/+$/, '');
+      if (val.tokenFile) {
+        tokenFile = expandHome(String(val.tokenFile), homeDir);
+      }
+      if (val.token && String(val.token).trim()) {
+        token = String(val.token).trim();
+      }
+      if (val.description) {
+        description = String(val.description).trim();
+      }
+    }
+    if (!url) continue;
+    out[name] = {
+      name,
+      url,
+      tokenFile: expandHome(tokenFile, homeDir),
+      token,
+      description,
+    };
+  }
+  return out;
+}
 
 export function resolveMode({ envMode, configMode, tunnelHost, remoteUrl } = {}) {
   const raw = String(envMode || configMode || '').trim().toLowerCase();
@@ -153,8 +210,8 @@ export function resolveMode({ envMode, configMode, tunnelHost, remoteUrl } = {})
 }
 
 export function resolveRemoteTransport({
-  mode = MODE,
-  remoteUrl = REMOTE_URL,
+  mode = 'local',
+  remoteUrl = '',
   tunnelHost = TUNNEL_HOST,
 } = {}) {
   if (mode !== 'remote') return 'local';
@@ -163,20 +220,192 @@ export function resolveRemoteTransport({
   return 'ssh';
 }
 
-export const MODE = resolveMode({
-  envMode: process.env.AGENT_BROWSER_MODE,
-  configMode: USER_CONFIG.mode,
-  tunnelHost: TUNNEL_HOST,
-  remoteUrl: REMOTE_URL,
-});
-export const IS_REMOTE_MODE = MODE === 'remote';
-export const REMOTE_TRANSPORT = resolveRemoteTransport({
-  mode: MODE,
-  remoteUrl: REMOTE_URL,
-  tunnelHost: TUNNEL_HOST,
-});
-export const IS_HTTP_REMOTE = MODE === 'remote' && Boolean(REMOTE_URL);
-export const IS_SSH_REMOTE = MODE === 'remote' && !REMOTE_URL;
+export function resolveRemoteTarget({
+  remoteName,
+  envRemote = process.env.AGENT_BROWSER_REMOTE,
+  envMode = process.env.AGENT_BROWSER_MODE,
+  envRemoteUrl = process.env.AGENT_BROWSER_REMOTE_URL,
+  envRemoteToken = process.env.AGENT_BROWSER_REMOTE_TOKEN,
+  envRemoteTokenFile = process.env.AGENT_BROWSER_REMOTE_TOKEN_FILE,
+  userConfig = USER_CONFIG,
+  tunnelHost = TUNNEL_HOST,
+  defaultTokenFile = RPC_TOKEN_FILE,
+  homeDir = HOME,
+} = {}) {
+  const remotes = normalizeRemotes(userConfig, { defaultTokenFile, homeDir });
+  const remoteNames = Object.keys(remotes);
+  const baseTokenFile = expandHome(
+    envRemoteTokenFile || userConfig?.remoteTokenFile || defaultTokenFile,
+    homeDir
+  );
+  const legacyUrl = String(userConfig?.remoteUrl || '').trim().replace(/\/+$/, '');
+
+  const buildRemote = (name, url, tokenFile, explicitToken = null) => {
+    const resolvedToken =
+      explicitToken ||
+      (envRemoteToken && String(envRemoteToken).trim()) ||
+      readTokenFile(tokenFile) ||
+      null;
+    return {
+      mode: 'remote',
+      transport: 'http',
+      isRemoteMode: true,
+      isHttpRemote: true,
+      isSshRemote: false,
+      remoteName: name || null,
+      remoteUrl: url,
+      remoteTokenFile: tokenFile,
+      remoteToken: resolvedToken,
+      remotes,
+    };
+  };
+
+  const buildLocal = (explicitName = null) => ({
+    mode: 'local',
+    transport: 'local',
+    isRemoteMode: false,
+    isHttpRemote: false,
+    isSshRemote: false,
+    remoteName: explicitName,
+    remoteUrl: '',
+    remoteTokenFile: baseTokenFile,
+    remoteToken: null,
+    remotes,
+  });
+
+  // 1. Explicit --remote / AGENT_BROWSER_REMOTE
+  const explicitRemote = String(remoteName || envRemote || '').trim();
+  if (explicitRemote) {
+    if (explicitRemote.toLowerCase() === 'local') {
+      return buildLocal('local');
+    }
+    if (remotes[explicitRemote]) {
+      const entry = remotes[explicitRemote];
+      return buildRemote(explicitRemote, entry.url, entry.tokenFile, entry.token);
+    }
+    if (/^https?:\/\//i.test(explicitRemote)) {
+      return buildRemote(null, explicitRemote.replace(/\/+$/, ''), baseTokenFile);
+    }
+    const available = [...remoteNames, 'local'].join(', ');
+    throw new Error(`Unknown remote "${explicitRemote}". Available: ${available}`);
+  }
+
+  // 2. Explicit AGENT_BROWSER_MODE=local
+  const normEnvMode = String(envMode || '').trim().toLowerCase();
+  if (normEnvMode === 'local') {
+    return buildLocal();
+  }
+
+  // 3. Explicit AGENT_BROWSER_REMOTE_URL
+  const normEnvUrl = String(envRemoteUrl || '').trim().replace(/\/+$/, '');
+  if (normEnvUrl) {
+    const matched = Object.values(remotes).find((r) => r.url === normEnvUrl);
+    return buildRemote(
+      matched ? matched.name : null,
+      normEnvUrl,
+      matched && !envRemoteTokenFile ? matched.tokenFile : baseTokenFile,
+      matched ? matched.token : null
+    );
+  }
+
+  // 4. Config mode explicitly local
+  const normCfgMode = String(userConfig?.mode || '').trim().toLowerCase();
+  if (normCfgMode === 'local') {
+    return buildLocal();
+  }
+
+  // 5. Named defaultRemote in config
+  const defaultRemote = String(userConfig?.defaultRemote || '').trim();
+  if (defaultRemote) {
+    if (defaultRemote.toLowerCase() === 'local') {
+      return buildLocal('local');
+    }
+    if (remotes[defaultRemote]) {
+      const entry = remotes[defaultRemote];
+      return buildRemote(defaultRemote, entry.url, entry.tokenFile, entry.token);
+    }
+    const available = [...remoteNames, 'local'].join(', ');
+    throw new Error(`Configured defaultRemote "${defaultRemote}" not found. Available: ${available}`);
+  }
+
+  // 6. Legacy remoteUrl in config
+  if (legacyUrl) {
+    const matched = Object.values(remotes).find((r) => r.url === legacyUrl);
+    return buildRemote(
+      matched ? matched.name : null,
+      legacyUrl,
+      matched ? matched.tokenFile : baseTokenFile,
+      matched ? matched.token : null
+    );
+  }
+
+  // 7. Single named remote auto-selected
+  if (remoteNames.length === 1) {
+    const entry = remotes[remoteNames[0]];
+    return buildRemote(entry.name, entry.url, entry.tokenFile, entry.token);
+  }
+
+  // 8. Multiple remotes configured without defaultRemote
+  if (remoteNames.length > 1) {
+    const err = new Error(
+      `Multiple remotes configured (${remoteNames.join(', ')}) and no defaultRemote is set. ` +
+        `Pass --remote <name> or run "agent-browser use <name>".`
+    );
+    err.code = 'AMBIGUOUS_REMOTE';
+    throw err;
+  }
+
+  // 9. Fallback: SSH tunnel remote mode or local
+  const mode = resolveMode({
+    envMode: normEnvMode,
+    configMode: normCfgMode,
+    tunnelHost,
+    remoteUrl: '',
+  });
+  if (mode === 'remote') {
+    return {
+      mode: 'remote',
+      transport: resolveRemoteTransport({ mode, remoteUrl: '', tunnelHost }),
+      isRemoteMode: true,
+      isHttpRemote: false,
+      isSshRemote: true,
+      remoteName: null,
+      remoteUrl: '',
+      remoteTokenFile: baseTokenFile,
+      remoteToken: null,
+      remotes,
+    };
+  }
+  return buildLocal();
+}
+
+export const REMOTES = normalizeRemotes(USER_CONFIG);
+let defaultTarget;
+try {
+  defaultTarget = resolveRemoteTarget();
+} catch {
+  defaultTarget = {
+    mode: 'remote',
+    transport: 'http',
+    isRemoteMode: true,
+    isHttpRemote: true,
+    isSshRemote: false,
+    remoteName: null,
+    remoteUrl: '',
+    remoteTokenFile: RPC_TOKEN_FILE,
+    remoteToken: null,
+    remotes: REMOTES,
+  };
+}
+
+export const DEFAULT_REMOTE_TARGET = defaultTarget;
+export const REMOTE_URL = defaultTarget.remoteUrl;
+export const REMOTE_TOKEN_FILE = defaultTarget.remoteTokenFile;
+export const MODE = defaultTarget.mode;
+export const IS_REMOTE_MODE = defaultTarget.isRemoteMode;
+export const REMOTE_TRANSPORT = defaultTarget.transport;
+export const IS_HTTP_REMOTE = defaultTarget.isHttpRemote;
+export const IS_SSH_REMOTE = defaultTarget.isSshRemote;
 
 // Default to GUI Chrome on macOS (user views & interacts directly on screen),
 // and headless=new on Linux servers (can be overridden via config/env).
@@ -251,7 +480,7 @@ export function getSystemdEnv() {
   return env;
 }
 
-export function resolveSessionName(explicit) {
+export function resolveSessionName(explicit, { isHttpRemote = IS_HTTP_REMOTE } = {}) {
   if (explicit && String(explicit).trim()) {
     return String(explicit).trim();
   }
@@ -260,7 +489,7 @@ export function resolveSessionName(explicit) {
   }
   if (process.env.TMUX_PANE && process.env.TMUX_PANE.trim()) {
     const raw = process.env.TMUX_PANE.trim().replace(/^%/, '');
-    if (IS_HTTP_REMOTE) {
+    if (isHttpRemote) {
       const shortHost = (os.hostname() || 'remote').split('.')[0];
       return `${shortHost}-pane-${raw}`;
     }

@@ -86,7 +86,7 @@ export function requestRemoteHttp(
   reqPath,
   body = null,
   timeoutMs = 65000,
-  { baseUrl = REMOTE_URL, token = getRemoteToken() } = {}
+  { baseUrl = REMOTE_URL, token = getRemoteToken(), tokenFile = REMOTE_TOKEN_FILE } = {}
 ) {
   return new Promise((resolve, reject) => {
     if (!baseUrl) {
@@ -133,7 +133,7 @@ export function requestRemoteHttp(
           if (res.statusCode === 401) {
             const err = new Error(
               `Remote RPC authentication failed (401) at ${baseUrl}. ` +
-                `Ensure ${REMOTE_TOKEN_FILE} (or remoteToken / AGENT_BROWSER_REMOTE_TOKEN) matches the browser host.`
+                `Ensure ${tokenFile} (or remoteToken / AGENT_BROWSER_REMOTE_TOKEN) matches the browser host.`
             );
             err.statusCode = 401;
             return reject(err);
@@ -174,19 +174,71 @@ export function requestRemoteHttp(
   });
 }
 
-export function requestDaemon(method, reqPath, body = null, timeoutMs = 65000) {
-  if (IS_HTTP_REMOTE) {
-    return requestRemoteHttp(method, reqPath, body, timeoutMs);
+function resolveHttpArgs(target) {
+  return {
+    isHttpRemote: target?.isHttpRemote ?? IS_HTTP_REMOTE,
+    baseUrl: target?.remoteUrl ?? REMOTE_URL,
+    token: target ? target.remoteToken : getRemoteToken(),
+    tokenFile: target?.remoteTokenFile ?? REMOTE_TOKEN_FILE,
+  };
+}
+
+export function requestDaemon(method, reqPath, body = null, timeoutMs = 65000, target = null) {
+  const httpArgs = resolveHttpArgs(target);
+  if (httpArgs.isHttpRemote) {
+    return requestRemoteHttp(method, reqPath, body, timeoutMs, httpArgs);
   }
   return requestUnix(method, reqPath, body, timeoutMs);
 }
 
-export async function getHealth(timeoutMs = 1500) {
+export async function getHealth(timeoutMs = 1500, target = null) {
   try {
-    const res = await requestDaemon('GET', '/health', null, timeoutMs);
+    const res = await requestDaemon('GET', '/health', null, timeoutMs, target);
     return res && res.ok ? res : null;
   } catch {
     return null;
+  }
+}
+
+export async function getLocalHealth(timeoutMs = 800) {
+  try {
+    const res = await requestUnix('GET', '/health', null, timeoutMs);
+    return res && res.ok ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function probeRemoteHealth(entry, timeoutMs = 2000) {
+  const token =
+    entry?.token ||
+    getRemoteToken({
+      envToken: '',
+      rpcEnvToken: '',
+      userConfig: {},
+      tokenFile: entry?.tokenFile || REMOTE_TOKEN_FILE,
+    });
+  try {
+    const health = await requestRemoteHttp('GET', '/health', null, timeoutMs, {
+      baseUrl: entry.url,
+      token,
+      tokenFile: entry?.tokenFile || REMOTE_TOKEN_FILE,
+    });
+    return {
+      ok: Boolean(health && health.ok),
+      health: health || null,
+      error: null,
+      code: null,
+      statusCode: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      health: null,
+      error: err?.message || String(err),
+      code: err?.code || null,
+      statusCode: err?.statusCode || null,
+    };
   }
 }
 
@@ -200,60 +252,82 @@ export async function isCdpReady(timeoutMs = 1000) {
   }
 }
 
-export async function waitForHealth(maxSeconds = 20) {
+export async function waitForHealth(maxSeconds = 20, target = null) {
   const deadline = Date.now() + maxSeconds * 1000;
   while (Date.now() < deadline) {
-    const h = await getHealth(800);
+    const h = await getHealth(800, target);
     if (h && h.connected) return h;
     await new Promise((r) => setTimeout(r, 250));
   }
   return null;
 }
 
-export async function startService() {
-  return await startServices({ getHealth, isCdpReady, waitForHealth });
+export async function startService(target = null) {
+  const localOnlyTarget = target && !target.isHttpRemote ? target : null;
+  return await startServices({
+    getHealth: (ms) => getHealth(ms, localOnlyTarget),
+    isCdpReady,
+    waitForHealth: (sec) => waitForHealth(sec, localOnlyTarget),
+    target,
+  });
 }
 
-export async function restartDaemon() {
-  return await restartDaemonOnly({ isCdpReady, waitForHealth });
+export async function restartDaemon(target = null) {
+  const localOnlyTarget = target && !target.isHttpRemote ? target : null;
+  return await restartDaemonOnly({
+    isCdpReady,
+    waitForHealth: (sec) => waitForHealth(sec, localOnlyTarget),
+    target,
+  });
 }
 
-export async function restartTunnel() {
-  return await restartTunnelOnly({ isCdpReady });
+export async function restartTunnel(target = null) {
+  return await restartTunnelOnly({ isCdpReady, target });
 }
 
-export async function startChrome() {
-  return await startChromeOnly({ isCdpReady });
+export async function startChrome(target = null) {
+  return await startChromeOnly({ isCdpReady, target });
 }
 
 // Backwards-compatible alias
 export const startServiceViaSystemd = startService;
 
-export async function ensureRunning({ autoStart = true } = {}) {
-  if (IS_HTTP_REMOTE) {
-    const existing = await getHealth(2000);
+export async function ensureRunning({ autoStart = true, target = null } = {}) {
+  const httpArgs = resolveHttpArgs(target);
+  if (httpArgs.isHttpRemote) {
+    const existing = await getHealth(2000, target);
     if (existing && existing.connected) return existing;
     throw new Error(
-      `Remote agent-browser daemon at ${REMOTE_URL} is not reachable or Chrome CDP is disconnected. ` +
+      `Remote agent-browser daemon at ${httpArgs.baseUrl} is not reachable or Chrome CDP is disconnected. ` +
         `Check the browser host (e.g. macOS menu bar tray) and Tailscale connectivity.`
     );
   }
 
-  const existing = await getHealth(1000);
+  const existing = await getHealth(1000, target);
   if (existing && existing.connected) return existing;
 
   if (!autoStart) {
     throw new Error('Agent Browser service is not running. Run "agent-browser start" first.');
   }
 
-  return await startService();
+  return await startService(target);
 }
 
-export async function sendCommand(command, { session, tab, args = {}, timeout, autoStart = true } = {}) {
+export async function sendCommand(
+  command,
+  { session, tab, args = {}, timeout, autoStart = true, target = null } = {}
+) {
   const httpTimeout = Math.max(Number(timeout || 60000) + 10000, 30000);
-  if (IS_HTTP_REMOTE) {
-    return await requestRemoteHttp('POST', '/cmd', { command, session, tab, args, timeout }, httpTimeout);
+  const httpArgs = resolveHttpArgs(target);
+  if (httpArgs.isHttpRemote) {
+    return await requestRemoteHttp(
+      'POST',
+      '/cmd',
+      { command, session, tab, args, timeout },
+      httpTimeout,
+      httpArgs
+    );
   }
-  await ensureRunning({ autoStart });
+  await ensureRunning({ autoStart, target });
   return await requestUnix('POST', '/cmd', { command, session, tab, args, timeout }, httpTimeout);
 }

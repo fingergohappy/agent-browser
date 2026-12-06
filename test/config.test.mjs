@@ -14,9 +14,12 @@ import {
   getRemoteToken,
   isPrivateLanIpv4,
   isTailscaleIpv4,
+  expandHome,
   loadUserConfig,
+  normalizeRemotes,
   resolveChromeBinary,
   resolveMode,
+  resolveRemoteTarget,
   resolveRemoteTransport,
   resolveRpcBindHosts,
   resolveViewerBindHosts,
@@ -205,5 +208,119 @@ test('macOS launchd plist templates (chrome, daemon, tray) render to valid Apple
     const parsed = JSON.parse(out);
     assert.ok(parsed.label.startsWith('com.agent-browser.'), `Unexpected plist Label: ${parsed.label}`);
     assert.equal(parsed.runAtLoad, true, `${name} should have RunAtLoad=true`);
+  }
+});
+
+
+test('normalizeRemotes and resolveRemoteTarget handle multi-remote, overrides, and backwards compatibility', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-multi-cfg-'));
+  try {
+    const t1 = path.join(tmpDir, 'token-mbp');
+    const t2 = path.join(tmpDir, 'token-mini');
+    fs.writeFileSync(t1, 'tok-mbp-123\n', { mode: 0o600 });
+    fs.writeFileSync(t2, 'tok-mini-456\n', { mode: 0o600 });
+
+    assert.equal(expandHome('~/.config/test', '/home/demo'), '/home/demo/.config/test');
+
+    const userConfig = {
+      mode: 'remote',
+      defaultRemote: 'mbp',
+      remotes: {
+        mbp: { url: 'http://100.109.186.41:9230/', tokenFile: t1 },
+        mini: 'http://100.72.2.90:9230/',
+      },
+    };
+    const norm = normalizeRemotes(userConfig, { defaultTokenFile: t2, homeDir: '/home/demo' });
+    assert.equal(norm.mbp.url, 'http://100.109.186.41:9230');
+    assert.equal(norm.mbp.tokenFile, t1);
+    assert.equal(norm.mini.url, 'http://100.72.2.90:9230');
+    assert.equal(norm.mini.tokenFile, t2);
+
+    // Default remote selected
+    const dflt = resolveRemoteTarget({
+      envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig, defaultTokenFile: t2,
+    });
+    assert.equal(dflt.remoteName, 'mbp');
+    assert.equal(dflt.remoteUrl, 'http://100.109.186.41:9230');
+    assert.equal(dflt.remoteToken, 'tok-mbp-123');
+    assert.equal(dflt.isHttpRemote, true);
+
+    // Explicit --remote mini
+    const pickMini = resolveRemoteTarget({
+      remoteName: 'mini',
+      envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig, defaultTokenFile: t2,
+    });
+    assert.equal(pickMini.remoteName, 'mini');
+    assert.equal(pickMini.remoteUrl, 'http://100.72.2.90:9230');
+    assert.equal(pickMini.remoteToken, 'tok-mini-456');
+
+    // Explicit --remote local overrides remote mode
+    const pickLocal = resolveRemoteTarget({
+      remoteName: 'local',
+      envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig, defaultTokenFile: t2,
+    });
+    assert.equal(pickLocal.mode, 'local');
+    assert.equal(pickLocal.isHttpRemote, false);
+    assert.equal(pickLocal.remoteName, 'local');
+
+    // AGENT_BROWSER_REMOTE env override
+    const envPick = resolveRemoteTarget({
+      envRemote: 'mini', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig, defaultTokenFile: t2,
+    });
+    assert.equal(envPick.remoteName, 'mini');
+
+    // AGENT_BROWSER_REMOTE_URL override
+    const envUrlPick = resolveRemoteTarget({
+      envRemote: '', envMode: '', envRemoteUrl: 'http://100.72.2.90:9230/', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig, defaultTokenFile: t2,
+    });
+    assert.equal(envUrlPick.remoteName, 'mini');
+    assert.equal(envUrlPick.remoteUrl, 'http://100.72.2.90:9230');
+
+    // Single remote auto-selected when defaultRemote omitted
+    const single = resolveRemoteTarget({
+      envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig: { remotes: { mbp: { url: 'http://100.109.186.41:9230', tokenFile: t1 } } },
+      defaultTokenFile: t2,
+    });
+    assert.equal(single.remoteName, 'mbp');
+
+    // Multiple remotes without defaultRemote throws clear error
+    assert.throws(
+      () =>
+        resolveRemoteTarget({
+          envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+          userConfig: { remotes: { mbp: 'http://100.109.186.41:9230', mini: 'http://100.72.2.90:9230' } },
+          defaultTokenFile: t2,
+        }),
+      /Multiple remotes configured/
+    );
+
+    // Unknown remote throws clear error
+    assert.throws(
+      () =>
+        resolveRemoteTarget({
+          remoteName: 'ghost',
+          envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+          userConfig, defaultTokenFile: t2,
+        }),
+      /Unknown remote "ghost"/
+    );
+
+    // Legacy remoteUrl only
+    const legacy = resolveRemoteTarget({
+      envRemote: '', envMode: '', envRemoteUrl: '', envRemoteToken: '', envRemoteTokenFile: '',
+      userConfig: { mode: 'remote', remoteUrl: 'http://100.109.186.41:9230' },
+      defaultTokenFile: t1,
+    });
+    assert.equal(legacy.isHttpRemote, true);
+    assert.equal(legacy.remoteUrl, 'http://100.109.186.41:9230');
+    assert.equal(legacy.remoteToken, 'tok-mbp-123');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

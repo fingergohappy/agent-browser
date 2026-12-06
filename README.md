@@ -113,6 +113,29 @@ What this installs:
 - Installs `~/.local/bin/agent-browser` CLI wrapper and skill symlinks
 - Stops & disables all local systemd services (`chrome`, `tunnel`, `daemon`, `tray`) — **zero background processes on Linux**
 
+### 2b. Multiple Remote Hosts (Optional)
+
+You can register multiple browser hosts in `~/.config/agent-browser/config.json` and switch between them at any time:
+
+```json
+{
+  "mode": "remote",
+  "defaultRemote": "mbp",
+  "remotes": {
+    "mbp":  { "url": "http://100.109.186.41:9230", "tokenFile": "~/.config/agent-browser/rpc-token-mbp" },
+    "mini": { "url": "http://100.72.2.90:9230",    "tokenFile": "~/.config/agent-browser/rpc-token-mini" }
+  },
+  "headless": false
+}
+```
+
+```bash
+agent-browser remotes                  # Probe all configured remotes + local status
+agent-browser --remote mini open ...   # Target a specific remote for one command (or AGENT_BROWSER_REMOTE=mini)
+agent-browser --remote local status    # Target local Chrome/Daemon on this machine
+agent-browser use mini                 # Switch defaultTarget persistently in config.json (or "use local")
+```
+
 ### 3. Linux — Local Mode (Optional: Standalone Headless or Desktop Chrome)
 
 ```bash
@@ -166,6 +189,8 @@ Configured via `~/.config/agent-browser/config.json` or `AGENT_BROWSER_*` enviro
 | Setting | Environment Variable | `config.json` key | Default |
 |---|---|---|---|
 | Operating mode | `AGENT_BROWSER_MODE` | `mode` | `remote` if `remoteUrl`/`tunnelHost` set, else `local` |
+| Named remote target | `AGENT_BROWSER_REMOTE` (`--remote`/`-r`) | `defaultRemote` | `""` (auto if 1 remote) |
+| Named remote registry | — | `remotes` | `{}` |
 | Remote HTTP RPC URL (client) | `AGENT_BROWSER_REMOTE_URL` | `remoteUrl` | `""` (unset) |
 | Remote HTTP RPC token (client) | `AGENT_BROWSER_REMOTE_TOKEN` | `remoteToken` | `~/.config/agent-browser/rpc-token` (`0600`) |
 | Enable HTTP RPC server (host) | `AGENT_BROWSER_RPC_ENABLED` | `rpcEnabled` | `false` (`true` on macOS deploy) |

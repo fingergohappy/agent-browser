@@ -15,21 +15,33 @@ description: Control the shared persistent Chrome browser via the `agent-browser
 ## Standard workflow
 
 0. **Check / choose which machine runs the browser**
-   - First check if the configured browser host is already reachable:
+   - First inspect all configured browser hosts and local status (probes every entry in `config.json` `remotes` plus `local`):
      ```bash
+     agent-browser remotes
      agent-browser status
      ```
-   - If the configured host is reachable (`Daemon: reachable`), use it directly.
-   - **If the configured host is unreachable, no browser host is running, or the user asks to start `agent-browser` without specifying which machine**:
-     - **Ask the user which machine they are currently using / want to run the browser on** (e.g., their MacBook, Mac mini, or another desktop host) instead of guessing or silently starting a random host.
-     - Once the user confirms the machine:
-       - If it is the default host and its service is stopped, ask the user to start it from that Mac's menu bar tray (or run `ssh <host> 'agent-browser start'` if authorized).
-       - If it is a different host, target it per-command / per-session without overwriting global config:
-         ```bash
-         AGENT_BROWSER_REMOTE_URL=http://<tailscale-ip>:9230 agent-browser status
-         # (add AGENT_BROWSER_REMOTE_TOKEN_FILE=... or AGENT_BROWSER_REMOTE_TOKEN=... if that host uses a separate token)
-         ```
-         Or update `remoteUrl` in `~/.config/agent-browser/config.json` (and sync `~/.config/agent-browser/rpc-token`) if the user wants to switch the default host.
+   - If multiple remotes are configured (or the user hasn't specified which machine/mode, or the default host is unreachable):
+     - **Ask the user first** using the live `agent-browser remotes` list (e.g., `mbp`, another remote Mac, local GUI on `ffl` via `NOOP-1` + `fvnc`, or local headless mode `--headless=new` if the user explicitly says "无头模式" / headless) instead of guessing or silently starting Chrome.
+   - Target the chosen host cleanly:
+     - **Per-command or per-session** (without overwriting global config):
+       ```bash
+       agent-browser --remote mbp open https://example.com
+       # or set AGENT_BROWSER_REMOTE=mbp in this shell/pane
+       # or switch default persistently:
+       agent-browser use mbp      # or: agent-browser use local
+       ```
+     - If a remote Mac host is stopped, ask the user to start it from that Mac's menu bar tray (or run `ssh <host> 'agent-browser start'` if authorized).
+     - If targeting an unlisted host ad-hoc:
+       ```bash
+       AGENT_BROWSER_REMOTE_URL=http://<tailscale-ip>:9230 agent-browser status
+       ```
+     - If running locally on Linux (`ffl`):
+       ```bash
+       # Local GUI (default when config.json has "headless": false)
+       agent-browser --remote local start
+       # Local headless (only when the user asks for "无头模式" / headless)
+       AGENT_BROWSER_HEADLESS=true agent-browser --remote local start
+       ```
 
 1. **Open or attach to a tab**
    - Open a URL in your own tab (automatically creates a new tab if unbound, never clobbering another agent's page):
@@ -76,6 +88,7 @@ description: Control the shared persistent Chrome browser via the `agent-browser
    agent-browser console --level error
    agent-browser network --failed
    ```
+   - When presenting captured screenshots to the user, pass the PNG path to `pix show` (if `pix` is installed) instead of replying with raw local filesystem paths.
 
 5. **Troubleshooting remote connectivity (Linux remote HTTP mode)**
    - If the remote daemon is unreachable (e.g., the browser host slept or Chrome/Daemon stopped), run `agent-browser status`, confirm with the user which machine they want to use, and have them wake/start it from the menu bar tray (or run `ssh <host> 'agent-browser start'` if authorized).

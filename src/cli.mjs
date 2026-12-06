@@ -30,19 +30,25 @@ import {
   getRemoteToken,
   getRpcToken,
   getViewerToken,
+  loadUserConfig,
+  normalizeRemotes,
+  resolveRemoteTarget,
   resolveRpcBindHosts,
   resolveSessionName,
   resolveViewerBindHosts,
   rotateRpcToken,
   rotateViewerToken,
+  saveUserConfig,
 } from './config.mjs';
 import {
   followLogs,
   getHealth,
+  getLocalHealth,
   getServiceStates,
   isAnyServiceActive,
   isCdpReady,
   notify,
+  probeRemoteHealth,
   requestRemoteHttp,
   restartDaemon,
   restartTunnel,
@@ -84,6 +90,8 @@ function guessMimeType(filePath) {
 const VALUE_FLAGS = new Set([
   '--session',
   '-s',
+  '--remote',
+  '-r',
   '--tab',
   '--timeout',
   '--wait',
@@ -138,7 +146,7 @@ function parseArgs(argv) {
       if (next === undefined) {
         throw new Error(`Flag ${tok} requires a value.`);
       }
-      const key = tok === '-s' ? 'session' : tok.replace(/^--/, '');
+      const key = tok === '-s' ? 'session' : tok === '-r' ? 'remote' : tok.replace(/^--/, '');
       flags[key] = next;
       i += 2;
       continue;
@@ -175,6 +183,7 @@ Usage:
   agent-browser [global-flags] <command> [args...]
 
 Global flags:
+  --remote, -r <name>    Target remote host from config.json "remotes" (or "local" / http URL)
   --session, -s <name>   Session name (default: $AGENT_BROWSER_SESSION > $TMUX_PANE > default)
   --tab <tabId>          Target a specific tab ID (e.g. t1) without changing session binding
   --timeout <ms>         Override action/navigation timeout
@@ -191,6 +200,8 @@ Service commands (managed via systemd --user on Linux, launchd on macOS):
   chrome                 Start local Chrome only (local mode)
   toggle                 Toggle service on/off (with desktop notification)
   status                 Show mode, Chrome/Tunnel, Daemon, RPC, Viewer, CDP, and tab status
+  remotes                List and probe all configured browser remotes plus local mode
+  use <name|local>       Switch default target in config.json (named remote or "local")
   rpc [--token] [--rotate-token]
                          Show HTTP JSON-RPC server URLs / auth token / rotate token
   viewer [--print-url] [--token] [--rotate-token]
@@ -238,24 +249,163 @@ function output(flags, data, formatter) {
   }
 }
 
-async function cmdStatus(flags) {
-  if (IS_HTTP_REMOTE) {
+async function cmdRemotes(flags) {
+  const userCfg = loadUserConfig(CONFIG_FILE);
+  const remotes = normalizeRemotes(userCfg);
+  const legacyUrl = String(userCfg?.remoteUrl || '').trim().replace(/\/+$/, '');
+
+  let activeDefault = null;
+  try {
+    const resolved = resolveRemoteTarget({ envRemote: '', envRemoteUrl: '', envMode: '', userConfig: userCfg });
+    activeDefault = resolved.isHttpRemote ? resolved.remoteName || '(default)' : 'local';
+  } catch {
+    activeDefault = null;
+  }
+
+  const entries = Object.values(remotes);
+  if (legacyUrl && !entries.some((e) => e.url === legacyUrl)) {
+    entries.unshift({
+      name: 'default',
+      url: legacyUrl,
+      tokenFile: userCfg?.remoteTokenFile ? String(userCfg.remoteTokenFile) : REMOTE_TOKEN_FILE,
+      token: userCfg?.remoteToken || null,
+      description: 'legacy remoteUrl',
+      legacy: true,
+    });
+  }
+
+  const [probedRemotes, localHealth, localCdp] = await Promise.all([
+    Promise.all(
+      entries.map(async (entry) => {
+        const probe = await probeRemoteHealth(entry, 2000);
+        return {
+          name: entry.name,
+          url: entry.url,
+          tokenFile: entry.tokenFile,
+          description: entry.description || '',
+          isDefault: Boolean(activeDefault === entry.name || (entry.legacy && activeDefault === '(default)')),
+          reachable: probe.ok,
+          connected: Boolean(probe.health?.connected),
+          hostname: probe.health?.hostname || null,
+          tabsCount: probe.health?.tabsCount ?? null,
+          sessionsCount: probe.health?.sessionsCount ?? null,
+          error: probe.error,
+        };
+      })
+    ),
+    getLocalHealth(600),
+    isCdpReady(600),
+  ]);
+
+  const localInfo = {
+    name: 'local',
+    mode: CHROME_HEADLESS ? 'headless=new' : 'gui',
+    isDefault: activeDefault === 'local',
+    reachable: Boolean(localHealth && localHealth.ok),
+    cdpReady: Boolean(localCdp),
+    tabsCount: localHealth?.tabsCount ?? null,
+  };
+
+  const data = {
+    ok: true,
+    configFile: CONFIG_FILE,
+    defaultTarget: activeDefault,
+    remotes: probedRemotes,
+    local: localInfo,
+  };
+
+  return output(flags, data, () => {
+    if (!probedRemotes.length) {
+      console.log('(no named remotes configured in config.json)');
+    } else {
+      for (const r of probedRemotes) {
+        const mark = r.isDefault ? '*' : ' ';
+        const desc = r.description ? ` (${r.description})` : '';
+        if (r.reachable) {
+          const host = r.hostname ? `${r.hostname}, ` : '';
+          console.log(
+            `${mark} ${r.name}	${r.url}	reachable (${host}tabs: ${r.tabsCount}, CDP: ${r.connected ? 'ready' : 'disconnected'})${desc}`
+          );
+        } else {
+          console.log(`${mark} ${r.name}	${r.url}	unreachable (${r.error || 'no response'})${desc}`);
+        }
+      }
+    }
+    const lMark = localInfo.isDefault ? '*' : ' ';
+    const lState = localInfo.reachable
+      ? `running (tabs: ${localInfo.tabsCount})`
+      : localInfo.cdpReady
+        ? 'cdp ready (daemon stopped)'
+        : 'stopped (start with: agent-browser --remote local start)';
+    console.log(`${lMark} local	${localInfo.mode}	${lState}`);
+  });
+}
+
+async function cmdUse(name, flags) {
+  if (!name) {
+    throw new Error('Usage: agent-browser use <remoteName|local>');
+  }
+  const targetName = String(name).trim();
+  const userCfg = loadUserConfig(CONFIG_FILE);
+  const remotes = normalizeRemotes(userCfg);
+  const nextCfg = { ...userCfg };
+
+  if (targetName.toLowerCase() === 'local') {
+    nextCfg.mode = 'local';
+    saveUserConfig(nextCfg, CONFIG_FILE);
+    return output(
+      flags,
+      { ok: true, mode: 'local', defaultTarget: 'local', configFile: CONFIG_FILE },
+      () => console.log(`Default target switched to local (${CHROME_HEADLESS ? 'headless=new' : 'gui'}) in ${CONFIG_FILE}`)
+    );
+  }
+
+  if (!remotes[targetName]) {
+    const available = [...Object.keys(remotes), 'local'].join(', ');
+    throw new Error(`Unknown remote "${targetName}". Available: ${available}`);
+  }
+
+  nextCfg.mode = 'remote';
+  nextCfg.defaultRemote = targetName;
+  nextCfg.remoteUrl = remotes[targetName].url;
+  saveUserConfig(nextCfg, CONFIG_FILE);
+  return output(
+    flags,
+    {
+      ok: true,
+      mode: 'remote',
+      defaultRemote: targetName,
+      remoteUrl: remotes[targetName].url,
+      configFile: CONFIG_FILE,
+    },
+    () => console.log(`Default target switched to ${targetName} (${remotes[targetName].url}) in ${CONFIG_FILE}`)
+  );
+}
+
+async function cmdStatus(flags, target) {
+  if (target.isHttpRemote) {
     let health = null;
     let healthError = null;
     try {
-      health = await requestRemoteHttp('GET', '/health', null, 2500);
+      health = await requestRemoteHttp('GET', '/health', null, 2500, {
+        baseUrl: target.remoteUrl,
+        token: target.remoteToken,
+        tokenFile: target.remoteTokenFile,
+      });
     } catch (err) {
       healthError = err?.message || String(err);
     }
-    const tokenConfigured = Boolean(getRemoteToken());
+    const tokenConfigured = Boolean(target.remoteToken);
     const info = {
       ok: true,
       manager: 'none (remote-http)',
-      mode: MODE,
-      transport: REMOTE_TRANSPORT,
+      mode: target.mode,
+      transport: target.transport,
       configFile: CONFIG_FILE,
-      remoteUrl: REMOTE_URL,
-      remoteTokenFile: REMOTE_TOKEN_FILE,
+      remoteName: target.remoteName,
+      remoteUrl: target.remoteUrl,
+      remoteTokenFile: target.remoteTokenFile,
+      remotes: Object.keys(target.remotes || {}),
       tokenConfigured,
       reachable: Boolean(health && health.ok),
       error: healthError,
@@ -264,8 +414,9 @@ async function cmdStatus(flags) {
     };
 
     return output(flags, info, () => {
-      console.log(`mode:    remote-http (${REMOTE_URL})`);
-      console.log(`auth:    ${tokenConfigured ? `token configured (${REMOTE_TOKEN_FILE})` : `NOT configured (${REMOTE_TOKEN_FILE})`}`);
+      const nameTag = target.remoteName ? ` [${target.remoteName}]` : '';
+      console.log(`mode:    remote-http${nameTag} (${target.remoteUrl})`);
+      console.log(`auth:    ${tokenConfigured ? `token configured (${target.remoteTokenFile})` : `NOT configured (${target.remoteTokenFile})`}`);
       if (health && health.ok) {
         const hostTag = health.hostname ? ` on ${health.hostname}` : '';
         console.log(
@@ -280,23 +431,28 @@ async function cmdStatus(flags) {
       } else {
         console.log(`Daemon:  unreachable (${healthError || 'no response'})`);
       }
+      if (info.remotes.length > 0) {
+        const listed = info.remotes.map((r) => (r === target.remoteName ? `${r}*` : r));
+        listed.push('local');
+        console.log(`remotes: ${listed.join(', ')} (run "agent-browser remotes" to probe all)`);
+      }
     });
   }
 
-  const states = getServiceStates();
+  const states = getServiceStates(target);
   const cdp = await isCdpReady(800);
-  const health = await getHealth(800);
+  const health = await getHealth(800, target);
 
   const info = {
     ok: true,
     manager: states.manager,
-    mode: MODE,
-    transport: REMOTE_TRANSPORT,
+    mode: target.mode,
+    transport: target.transport,
     headless: CHROME_HEADLESS,
     profile: PROFILE_DIR,
     configFile: CONFIG_FILE,
     cdpUrl: CDP_URL,
-    tunnel: IS_REMOTE_MODE
+    tunnel: target.isRemoteMode
       ? {
           host: TUNNEL_HOST || null,
           forward: TUNNEL_HOST
@@ -330,16 +486,16 @@ async function cmdStatus(flags) {
   };
 
   output(flags, info, () => {
-    const modeDesc = IS_REMOTE_MODE
+    const modeDesc = target.isRemoteMode
       ? `remote (${TUNNEL_HOST ? `ssh -> ${TUNNEL_HOST}:${TUNNEL_REMOTE_PORT}` : CDP_URL})`
       : `local (${CHROME_HEADLESS ? 'headless=new' : 'gui'})`;
     console.log(`manager: ${info.manager} | mode: ${modeDesc}`);
-    if (!IS_REMOTE_MODE) {
+    if (!target.isRemoteMode) {
       console.log(`profile: ${info.profile}`);
     }
     console.log(`CDP:     ${info.cdpUrl} (${info.cdpReady ? `ready - ${info.browser}` : 'not ready'})`);
     console.log(`socket:  ${info.socket}`);
-    if (IS_REMOTE_MODE) {
+    if (target.isRemoteMode) {
       console.log(`Tunnel:  ${states.tunnel}${info.tunnel?.forward ? ` (${info.tunnel.forward})` : ''}`);
       console.log(`Chrome:  ${states.chrome}`);
     } else {
@@ -486,8 +642,8 @@ async function cmdViewer(flags) {
   });
 }
 
-async function cmdStart(flags) {
-  const health = await startService();
+async function cmdStart(flags, target) {
+  const health = await startService(target);
   if (flags.notify) {
     notify('Agent Browser 已启动', `Chrome + Daemon 就绪（当前 ${health.tabsCount} 个标签页）`);
   }
@@ -497,9 +653,9 @@ async function cmdStart(flags) {
   });
 }
 
-async function cmdStop(flags) {
+async function cmdStop(flags, target) {
   try {
-    await stopServices();
+    await stopServices(target);
   } catch (err) {
     if (flags.notify) notify('Agent Browser 停止失败', err.message, 'critical');
     throw err;
@@ -512,9 +668,9 @@ async function cmdStop(flags) {
   });
 }
 
-async function cmdRestart(flags) {
-  await cmdStop({ ...flags, notify: false, json: false });
-  const health = await startService();
+async function cmdRestart(flags, target) {
+  await cmdStop({ ...flags, notify: false, json: false }, target);
+  const health = await startService(target);
   if (flags.notify) {
     notify('Agent Browser 已重启', `Chrome + Daemon 就绪（${health.tabsCount} 个标签页）`);
   }
@@ -524,10 +680,10 @@ async function cmdRestart(flags) {
   });
 }
 
-async function cmdRestartDaemon(flags) {
+async function cmdRestartDaemon(flags, target) {
   let health;
   try {
-    health = await restartDaemon();
+    health = await restartDaemon(target);
   } catch (err) {
     if (flags.notify) notify('Daemon 重启失败', err.message, 'critical');
     throw err;
@@ -540,16 +696,16 @@ async function cmdRestartDaemon(flags) {
   });
 }
 
-async function cmdRestartTunnel(flags) {
-  const cdp = await restartTunnel();
+async function cmdRestartTunnel(flags, target) {
+  const cdp = await restartTunnel(target);
   output(flags, { ok: true, action: 'restart-tunnel', cdpUrl: CDP_URL, browser: cdp.Browser }, () => {
     console.log(`SSH 隧道已重启 (CDP ready: ${CDP_URL} - ${cdp.Browser})`);
   });
 }
 
-async function cmdChromeOnly(flags) {
+async function cmdChromeOnly(flags, target) {
   try {
-    await startChrome();
+    await startChrome(target);
   } catch (err) {
     if (flags.notify) notify('Chrome 启动失败', err.message, 'critical');
     throw err;
@@ -562,16 +718,16 @@ async function cmdChromeOnly(flags) {
   });
 }
 
-async function cmdToggle(flags) {
-  if (isAnyServiceActive()) {
-    await cmdStop({ ...flags, notify: true });
+async function cmdToggle(flags, target) {
+  if (isAnyServiceActive(target)) {
+    await cmdStop({ ...flags, notify: true }, target);
   } else {
-    await cmdStart({ ...flags, notify: true });
+    await cmdStart({ ...flags, notify: true }, target);
   }
 }
 
-function cmdLogs(target) {
-  followLogs(target);
+function cmdLogs(logTarget, target) {
+  followLogs(logTarget, target);
 }
 
 export async function run(argv) {
@@ -584,39 +740,49 @@ export async function run(argv) {
     return;
   }
 
+  if (cmd === 'remotes') {
+    return await cmdRemotes(flags);
+  }
+  if (cmd === 'use') {
+    return await cmdUse(rest[0], flags);
+  }
+
+  const target = resolveRemoteTarget({ remoteName: flags.remote });
+
   // Service commands
   switch (cmd) {
     case 'status':
-      return await cmdStatus(flags);
+      return await cmdStatus(flags, target);
     case 'rpc':
       return await cmdRpc(flags);
     case 'viewer':
       return await cmdViewer(flags);
     case 'start':
-      return await cmdStart(flags);
+      return await cmdStart(flags, target);
     case 'stop':
-      return await cmdStop(flags);
+      return await cmdStop(flags, target);
     case 'restart':
-      return await cmdRestart(flags);
+      return await cmdRestart(flags, target);
     case 'restart-daemon':
-      return await cmdRestartDaemon(flags);
+      return await cmdRestartDaemon(flags, target);
     case 'restart-tunnel':
-      return await cmdRestartTunnel(flags);
+      return await cmdRestartTunnel(flags, target);
     case 'chrome':
-      return await cmdChromeOnly(flags);
+      return await cmdChromeOnly(flags, target);
     case 'toggle':
-      return await cmdToggle(flags);
+      return await cmdToggle(flags, target);
     case 'logs':
     case 'log':
-      return cmdLogs(rest[0]);
+      return cmdLogs(rest[0], target);
   }
 
-  const session = resolveSessionName(flags.session);
+  const session = resolveSessionName(flags.session, { isHttpRemote: target.isHttpRemote });
   const common = {
     session,
     tab: flags.tab,
     timeout: flags.timeout ? Number(flags.timeout) : undefined,
     autoStart: !flags['no-auto-start'],
+    target,
   };
 
   switch (cmd) {
@@ -711,7 +877,7 @@ export async function run(argv) {
       const maxChars = Number(flags['max-chars'] !== undefined ? flags['max-chars'] : 30000);
       let data = await sendCommand('snapshot', {
         ...common,
-        args: IS_HTTP_REMOTE
+        args: target.isHttpRemote
           ? {
               depth: flags.depth !== undefined ? Number(flags.depth) : undefined,
               inline: true,
@@ -723,7 +889,7 @@ export async function run(argv) {
             },
       });
 
-      if (IS_HTTP_REMOTE && typeof data.snapshot === 'string') {
+      if (target.isHttpRemote && typeof data.snapshot === 'string') {
         const snap = data.snapshot;
         if (flags.out) {
           const outPath = path.resolve(flags.out);
@@ -798,7 +964,7 @@ export async function run(argv) {
 
     case 'screenshot': {
       const requestedOut = rest[0] || flags.out;
-      if (IS_HTTP_REMOTE) {
+      if (target.isHttpRemote) {
         const isJpeg = /\.(jpe?g)$/i.test(requestedOut || '');
         const imgType = isJpeg ? 'jpeg' : 'png';
         const raw = await sendCommand('screenshot', {
@@ -904,7 +1070,7 @@ export async function run(argv) {
 
     case 'upload': {
       if (rest.length < 2) throw new Error('Usage: agent-browser upload <target> <filePath...>');
-      if (IS_HTTP_REMOTE) {
+      if (target.isHttpRemote) {
         let totalBytes = 0;
         const filePayloads = rest.slice(1).map((f) => {
           const abs = path.resolve(f);
