@@ -36,7 +36,25 @@ CLI_BIN = Path.home() / ".local" / "bin" / "agent-browser"
 CHROME_UNIT = "agent-browser-chrome.service"
 DAEMON_UNIT = "agent-browser-daemon.service"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-SOCKET_PATH = Path(os.environ.get("AGENT_BROWSER_SOCKET", str(RUNTIME_DIR / "agent-browser" / "daemon.sock")))
+
+
+def resolve_socket_path() -> Path:
+    env_sock = os.environ.get("AGENT_BROWSER_SOCKET", "").strip()
+    if env_sock:
+        return Path(env_sock)
+    cfg_dir = Path(os.environ.get("AGENT_BROWSER_CONFIG_DIR", str(Path.home() / ".config" / "agent-browser")))
+    cfg_file = cfg_dir / "config.json"
+    try:
+        if cfg_file.is_file():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and isinstance(cfg.get("socketPath"), str) and cfg["socketPath"].strip():
+                return Path(cfg["socketPath"].strip())
+    except Exception:
+        pass
+    return RUNTIME_DIR / "agent-browser" / "daemon.sock"
+
+
+SOCKET_PATH = resolve_socket_path()
 
 
 def unit_is_active(unit: str) -> bool:
@@ -99,6 +117,10 @@ class AgentBrowserTray:
         self.item_status = Gtk.MenuItem(label="○ 检查状态中...")
         self.item_status.set_sensitive(False)
         self.menu.append(self.item_status)
+
+        self.item_rpc = Gtk.MenuItem(label="远程访问: -")
+        self.item_rpc.set_sensitive(False)
+        self.menu.append(self.item_rpc)
 
         self.menu.append(Gtk.SeparatorMenuItem())
 
@@ -169,8 +191,9 @@ class AgentBrowserTray:
 
         if chrome_on and daemon_on:
             tabs = health.get("tabsCount") if health else "?"
+            sessions = health.get("sessionsCount") if health else "?"
             self.indicator.set_icon_full("agent-browser-active", "Agent Browser 运行中")
-            self.item_status.set_label(f"● 运行中 (Chrome + Daemon · {tabs} 个标签页)")
+            self.item_status.set_label(f"● 运行中 (Chrome + Daemon · {tabs} 页 · {sessions} 会话)")
             self.item_start.set_sensitive(False)
             self.item_stop.set_sensitive(True)
             self.item_restart_daemon.set_sensitive(True)
@@ -189,6 +212,19 @@ class AgentBrowserTray:
             self.item_stop.set_sensitive(False)
             self.item_restart_daemon.set_sensitive(False)
             self.item_chrome_only.set_sensitive(True)
+
+        rpc = health.get("rpc") if isinstance(health, dict) else None
+        if isinstance(rpc, dict) and rpc.get("enabled") and rpc.get("urls"):
+            urls = [u for u in rpc.get("urls", []) if isinstance(u, str)]
+            preferred = next((u for u in urls if "127.0.0.1" not in u and "::1" not in u), urls[0] if urls else "")
+            addr = preferred.replace("http://", "").replace("https://", "")
+            recent = int(rpc.get("recentClientsCount") or 0)
+            if recent > 0:
+                self.item_rpc.set_label(f"远程 HTTP RPC: ● {addr} ({recent} 活跃)")
+            else:
+                self.item_rpc.set_label(f"远程 HTTP RPC: ● {addr}")
+        else:
+            self.item_rpc.set_label("远程访问: ○ 未开启")
 
         return True
 

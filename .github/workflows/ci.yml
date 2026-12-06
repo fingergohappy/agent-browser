@@ -21,11 +21,18 @@ jobs:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: npm ci
 
-      - name: Check shell scripts syntax
-        run: bash -n scripts/*.sh
+      - name: Check shell & Python scripts syntax
+        run: |
+          bash -n scripts/*.sh
+          python3 -m py_compile tray/agent-browser-tray.py
 
       - name: Run tests
         run: npm test
+
+      - name: Build & verify Linux release package
+        run: |
+          ./scripts/build-linux-release.sh --version ci --out dist
+          (cd dist && sha256sum -c SHA256SUMS-linux.txt)
 
   build-and-test-macos:
     runs-on: macos-latest

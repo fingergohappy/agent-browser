@@ -76,11 +76,26 @@ What either option installs on macOS:
 
 > **Port conflict note**: Default CDP port is `9222` (pass `--cdp-port 9225` if `9222` is used by another Chrome profile) and default HTTP RPC port is `9230` (override via `--rpc-port`).
 >
-> **Building releases locally on macOS**: Run `./scripts/build-macos-release.sh --version v0.1.0 --out dist` on any Mac with Xcode CLT to produce all 3 architectures (`arm64`, `x86_64`, `universal`) and `SHA256SUMS.txt`. Pushing a tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers GitHub Actions to test, build, and publish the Release automatically.
+> **Building releases locally**: Run `./scripts/build-macos-release.sh --version v0.1.1 --out dist` on macOS (for `arm64`/`x86_64`/`universal`) or `./scripts/build-linux-release.sh --version v0.1.1 --out dist` on Linux. Pushing a tag (`git tag v0.1.1 && git push origin v0.1.1`) triggers GitHub Actions to test, build both Linux & macOS releases, and publish them automatically.
 >
 > **Direct macOS install from checkout**: Run `./scripts/install.sh --local --rpc`.
 
 ### 2. Linux — Remote HTTP Mode (Recommended, Zero Daemons)
+
+#### Option A: Install from GitHub Releases (Linux `x86_64` & `arm64`, no git checkout needed)
+
+Download `agent-browser-<tag>-linux.tar.gz` from GitHub Releases:
+
+```bash
+tar -xzf agent-browser-<tag>-linux.tar.gz
+cd agent-browser-<tag>-linux
+./install-linux.sh --remote-url http://<host-tailscale-ip>:9230
+# (or pass --remote-token <token>, or copy ~/.config/agent-browser/rpc-token from the browser host)
+```
+
+> `install-linux.sh` installs the runtime cleanly into `~/.local/libexec/agent-browser/app/` so you can delete the extracted directory afterward. For a standalone Linux browser host with GTK tray + HTTP RPC, run `./install-linux.sh --local --rpc`.
+
+#### Option B: Install from Source Checkout
 
 1. Copy the RPC token from macOS to Linux (`0600`):
    ```bash
