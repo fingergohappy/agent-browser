@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import {
+  CDP_HOST,
+  CDP_PORT,
   CDP_URL,
   CHROME_HEADLESS,
   CONFIG_FILE,
+  IS_REMOTE_MODE,
+  MODE,
   PROFILE_DIR,
   SOCKET_PATH,
   TOKEN_FILE,
+  TUNNEL_HOST,
+  TUNNEL_REMOTE_HOST,
+  TUNNEL_REMOTE_PORT,
   VIEWER_ENABLED,
   VIEWER_PORT,
   ensureViewerToken,
@@ -22,6 +29,7 @@ import {
   isCdpReady,
   notify,
   restartDaemon,
+  restartTunnel,
   sendCommand,
   startChrome,
   startService,
@@ -129,16 +137,17 @@ Global flags:
   --notify               Send desktop notification on service actions
 
 Service commands (managed via systemd --user on Linux, launchd on macOS):
-  start                  Start Chrome + Daemon (+ Remote Viewer)
-  stop                   Stop Daemon + Chrome
-  restart                Restart Chrome + Daemon
+  start                  Start Chrome + Daemon (or Tunnel + Daemon in remote mode)
+  stop                   Stop Daemon + Chrome (or Daemon + Tunnel in remote mode)
+  restart                Restart services
   restart-daemon         Restart Daemon only (preserves Chrome & login state)
-  chrome                 Start Chrome only
+  restart-tunnel         Restart SSH tunnel only (remote mode on Linux)
+  chrome                 Start local Chrome only (local mode)
   toggle                 Toggle service on/off (with desktop notification)
-  status                 Show Chrome, Daemon, Viewer, Tray, CDP, and tab status
+  status                 Show mode, Chrome/Tunnel, Daemon, Viewer, CDP, and tab status
   viewer [--print-url] [--token] [--rotate-token]
-                         Show remote viewer URLs / auth token / rotate token
-  logs [chrome|daemon|tray]  Follow service logs
+                         Show optional remote viewer URLs / auth token / rotate token
+  logs [chrome|tunnel|daemon|tray]  Follow service logs
 
 Tab & session commands:
   tabs                   List open tabs and session owners
@@ -189,13 +198,24 @@ async function cmdStatus(flags) {
   const info = {
     ok: true,
     manager: states.manager,
+    mode: MODE,
     headless: CHROME_HEADLESS,
     profile: PROFILE_DIR,
     configFile: CONFIG_FILE,
     cdpUrl: CDP_URL,
+    tunnel: IS_REMOTE_MODE
+      ? {
+          host: TUNNEL_HOST || null,
+          forward: TUNNEL_HOST
+            ? `${CDP_HOST}:${CDP_PORT} -> ${TUNNEL_HOST} (${TUNNEL_REMOTE_HOST}:${TUNNEL_REMOTE_PORT})`
+            : null,
+          state: states.tunnel,
+        }
+      : null,
     socket: SOCKET_PATH,
     units: {
       chrome: states.chrome,
+      tunnel: states.tunnel,
       daemon: states.daemon,
       tray: states.tray,
     },
@@ -211,11 +231,21 @@ async function cmdStatus(flags) {
   };
 
   output(flags, info, () => {
-    console.log(`manager: ${info.manager} (headless=${info.headless ? 'new' : 'gui'})`);
-    console.log(`profile: ${info.profile}`);
+    const modeDesc = IS_REMOTE_MODE
+      ? `remote (${TUNNEL_HOST ? `ssh -> ${TUNNEL_HOST}:${TUNNEL_REMOTE_PORT}` : CDP_URL})`
+      : `local (${CHROME_HEADLESS ? 'headless=new' : 'gui'})`;
+    console.log(`manager: ${info.manager} | mode: ${modeDesc}`);
+    if (!IS_REMOTE_MODE) {
+      console.log(`profile: ${info.profile}`);
+    }
     console.log(`CDP:     ${info.cdpUrl} (${info.cdpReady ? `ready - ${info.browser}` : 'not ready'})`);
     console.log(`socket:  ${info.socket}`);
-    console.log(`Chrome:  ${states.chrome}`);
+    if (IS_REMOTE_MODE) {
+      console.log(`Tunnel:  ${states.tunnel}${info.tunnel?.forward ? ` (${info.tunnel.forward})` : ''}`);
+      console.log(`Chrome:  ${states.chrome}`);
+    } else {
+      console.log(`Chrome:  ${states.chrome}`);
+    }
     console.log(
       `Daemon:  ${states.daemon}` +
         (health ? ` (pid ${health.pid}, tabs: ${health.tabsCount}, sessions: ${health.sessionsCount})` : '')
@@ -226,7 +256,7 @@ async function cmdStatus(flags) {
       console.log(`Viewer:  ${live} — ${urls.join(', ')}`);
       console.log(`Token:   ${TOKEN_FILE} (run "agent-browser viewer --print-url" for login URL)`);
     } else {
-      console.log('Viewer:  disabled');
+      console.log('Viewer:  disabled (optional)');
     }
     console.log(`Tray:    ${states.tray}`);
   });
@@ -342,6 +372,13 @@ async function cmdRestartDaemon(flags) {
   });
 }
 
+async function cmdRestartTunnel(flags) {
+  const cdp = await restartTunnel();
+  output(flags, { ok: true, action: 'restart-tunnel', cdpUrl: CDP_URL, browser: cdp.Browser }, () => {
+    console.log(`SSH 隧道已重启 (CDP ready: ${CDP_URL} - ${cdp.Browser})`);
+  });
+}
+
 async function cmdChromeOnly(flags) {
   try {
     await startChrome();
@@ -393,6 +430,8 @@ export async function run(argv) {
       return await cmdRestart(flags);
     case 'restart-daemon':
       return await cmdRestartDaemon(flags);
+    case 'restart-tunnel':
+      return await cmdRestartTunnel(flags);
     case 'chrome':
       return await cmdChromeOnly(flags);
     case 'toggle':

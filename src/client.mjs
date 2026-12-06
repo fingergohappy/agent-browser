@@ -6,6 +6,7 @@ import {
   isAnyServiceActive,
   notify,
   restartDaemonOnly,
+  restartTunnelOnly,
   startChromeOnly,
   startServices,
   stopServices,
@@ -107,6 +108,10 @@ export async function startService() {
 
 export async function restartDaemon() {
   return await restartDaemonOnly({ isCdpReady, waitForHealth });
+}
+
+export async function restartTunnel() {
+  return await restartTunnelOnly({ isCdpReady });
 }
 
 export async function startChrome() {

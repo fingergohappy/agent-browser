@@ -5,6 +5,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import {
+  buildTunnelSshArgs,
+  defaultHeadlessForPlatform,
   detectLanIpv4s,
   detectTailscaleIpv4s,
   ensureViewerToken,
@@ -12,9 +14,36 @@ import {
   isTailscaleIpv4,
   loadUserConfig,
   resolveChromeBinary,
+  resolveMode,
   resolveViewerBindHosts,
   rotateViewerToken,
 } from '../src/config.mjs';
+
+test('mode, headless platform defaults, and SSH tunnel arg builder', () => {
+  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: '' }), 'local');
+  assert.equal(resolveMode({ envMode: '', configMode: '', tunnelHost: 'mbp' }), 'remote');
+  assert.equal(resolveMode({ envMode: 'local', configMode: 'remote', tunnelHost: 'mbp' }), 'local');
+  assert.equal(resolveMode({ envMode: '', configMode: 'remote', tunnelHost: '' }), 'remote');
+
+  assert.equal(defaultHeadlessForPlatform('darwin'), false);
+  assert.equal(defaultHeadlessForPlatform('linux'), true);
+
+  const args = buildTunnelSshArgs({
+    localHost: '127.0.0.1',
+    localPort: 9222,
+    remoteHost: '127.0.0.1',
+    remotePort: 9225,
+    tunnelHost: 'mbp',
+    extraArgs: ['-4'],
+  });
+  assert.ok(args.includes('-N'));
+  assert.ok(args.includes('ExitOnForwardFailure=yes'));
+  assert.ok(args.includes('BatchMode=yes'));
+  assert.ok(args.includes('127.0.0.1:9222:127.0.0.1:9225'));
+  assert.equal(args[args.length - 1], 'mbp');
+
+  assert.throws(() => buildTunnelSshArgs({ tunnelHost: '' }), /not configured/i);
+});
 
 test('Tailscale CGNAT and LAN IPv4 classification', () => {
   assert.equal(isTailscaleIpv4('100.68.137.116'), true);
@@ -62,10 +91,10 @@ test('resolveViewerBindHosts handles auto, lan, localhost, explicit, and filters
   const macIfaces = {
     lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
     en0: [{ address: '192.168.50.22', family: 'IPv4', internal: false }],
-    utun4: [{ address: '100.101.22.9', family: 'IPv4', internal: false }],
-    utun5: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+    utun7: [{ address: '100.109.186.41', family: 'IPv4', internal: false }],
+    utun1500: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
   };
-  assert.deepEqual(resolveViewerBindHosts('auto', macIfaces), ['127.0.0.1', '100.101.22.9']);
+  assert.deepEqual(resolveViewerBindHosts('auto', macIfaces), ['127.0.0.1', '100.109.186.41']);
 });
 
 test('viewer token generation, persistence, rotation, and 0600 permissions', () => {
@@ -105,23 +134,33 @@ test('resolveChromeBinary finds Chrome on current machine', () => {
   assert.ok(bin && fs.existsSync(bin), `Expected system Chrome binary, got: ${bin}`);
 });
 
-test('macOS launchd plist templates render to valid Apple plist XML', () => {
+test('macOS launchd plist templates (chrome, daemon, tray) render to valid Apple plist XML with RunAtLoad=true', () => {
   const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-  for (const name of ['com.agent-browser.chrome.plist.tmpl', 'com.agent-browser.daemon.plist.tmpl']) {
+  for (const name of [
+    'com.agent-browser.chrome.plist.tmpl',
+    'com.agent-browser.daemon.plist.tmpl',
+    'com.agent-browser.tray.plist.tmpl',
+  ]) {
     const raw = fs.readFileSync(path.join(root, 'launchd', name), 'utf8');
     const rendered = raw
       .replaceAll('@PROJECT_DIR@', '/Users/test/agent-browser')
-      .replaceAll('@NODE_BIN@', '/opt/homebrew/bin/node')
+      .replaceAll('@NODE_BIN@', '/Users/test/.asdf/installs/nodejs/26.4.0/bin/node')
       .replaceAll('@CHROME_BIN@', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+      .replaceAll('@TRAY_BIN@', '/Users/test/.local/libexec/agent-browser/agent-browser-tray')
       .replaceAll('@HOME_DIR@', '/Users/test')
       .replaceAll('@LOG_DIR@', '/Users/test/Library/Logs/agent-browser')
       .replaceAll('@LAUNCHD_PATH@', '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin');
 
     const out = execFileSync(
       'python3',
-      ['-c', 'import plistlib, sys; d = plistlib.loads(sys.stdin.buffer.read()); print(d["Label"])'],
+      [
+        '-c',
+        'import json, plistlib, sys; d = plistlib.loads(sys.stdin.buffer.read()); print(json.dumps({"label": d["Label"], "runAtLoad": d["RunAtLoad"]}))',
+      ],
       { input: rendered, encoding: 'utf8' }
     ).trim();
-    assert.ok(out.startsWith('com.agent-browser.'), `Unexpected plist Label: ${out}`);
+    const parsed = JSON.parse(out);
+    assert.ok(parsed.label.startsWith('com.agent-browser.'), `Unexpected plist Label: ${parsed.label}`);
+    assert.equal(parsed.runAtLoad, true, `${name} should have RunAtLoad=true`);
   }
 });

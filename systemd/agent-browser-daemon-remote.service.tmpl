@@ -1,0 +1,16 @@
+[Unit]
+Description=Agent Browser Playwright CDP Daemon (remote Chrome via SSH tunnel)
+Wants=agent-browser-tunnel.service
+After=agent-browser-tunnel.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=@NODE_BIN@ @PROJECT_DIR@/src/daemon.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

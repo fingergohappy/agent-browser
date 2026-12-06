@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  CDP_URL,
   CHROME_LABEL,
   CHROME_PLIST,
   CHROME_UNIT,
@@ -10,12 +11,17 @@ import {
   DAEMON_UNIT,
   IS_LINUX,
   IS_MAC,
+  IS_REMOTE_MODE,
   LOCK_DIR,
   MAC_LOG_DIR,
+  MODE,
   PLATFORM,
   SOCKET_PATH,
   STATE_DIR,
+  TRAY_LABEL,
   TRAY_UNIT,
+  TUNNEL_HOST,
+  TUNNEL_UNIT,
   UID,
   getSystemdEnv,
 } from './config.mjs';
@@ -42,7 +48,6 @@ export async function withStartLock(fn, timeoutMs = 30000) {
       break;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      // Check if existing lock owner died or lock is stale
       let stale = false;
       try {
         const raw = fs.readFileSync(pidFile, 'utf8').trim();
@@ -162,13 +167,13 @@ function ensureLaunchdStarted(label, plistPath, { restart = false } = {}) {
   if (!info.loaded) {
     const boot = launchctl(['bootstrap', domain, plistPath]);
     if (boot.status !== 0) {
-      // Retry check in case of concurrent bootstrap
       info = launchdJobInfo(label);
       if (!info.loaded) {
         const detail = (boot.stderr || boot.stdout || '').trim();
         throw new Error(`Failed to bootstrap ${label} into ${domain}: ${detail}`);
       }
     }
+    info = launchdJobInfo(label);
   }
   const kickArgs = restart ? ['kickstart', '-k', `${domain}/${label}`] : ['kickstart', `${domain}/${label}`];
   if (restart || !info.running) {
@@ -223,7 +228,9 @@ export function getServiceStates() {
   if (IS_LINUX) {
     return {
       manager: 'systemd',
-      chrome: unitState(CHROME_UNIT),
+      mode: MODE,
+      chrome: IS_REMOTE_MODE ? `remote (${TUNNEL_HOST || CDP_URL})` : unitState(CHROME_UNIT),
+      tunnel: IS_REMOTE_MODE && TUNNEL_HOST ? unitState(TUNNEL_UNIT) : 'n/a',
       daemon: unitState(DAEMON_UNIT),
       tray: unitState(TRAY_UNIT),
     };
@@ -231,14 +238,18 @@ export function getServiceStates() {
   if (IS_MAC) {
     return {
       manager: 'launchd',
-      chrome: launchdJobInfo(CHROME_LABEL).state,
+      mode: MODE,
+      chrome: IS_REMOTE_MODE ? `remote (${TUNNEL_HOST || CDP_URL})` : launchdJobInfo(CHROME_LABEL).state,
+      tunnel: 'n/a',
       daemon: launchdJobInfo(DAEMON_LABEL).state,
-      tray: 'n/a (macOS)',
+      tray: launchdJobInfo(TRAY_LABEL).state,
     };
   }
   return {
     manager: PLATFORM,
+    mode: MODE,
     chrome: 'unsupported',
+    tunnel: 'n/a',
     daemon: 'unsupported',
     tray: 'n/a',
   };
@@ -246,15 +257,59 @@ export function getServiceStates() {
 
 export function isAnyServiceActive() {
   if (IS_LINUX) {
+    if (IS_REMOTE_MODE) {
+      return unitIsActive(DAEMON_UNIT) || (Boolean(TUNNEL_HOST) && unitIsActive(TUNNEL_UNIT));
+    }
     return unitIsActive(CHROME_UNIT) || unitIsActive(DAEMON_UNIT);
   }
   if (IS_MAC) {
+    if (IS_REMOTE_MODE) return launchdJobInfo(DAEMON_LABEL).running;
     return launchdJobInfo(CHROME_LABEL).running || launchdJobInfo(DAEMON_LABEL).running;
   }
   return false;
 }
 
+export async function waitForCdp(isCdpReady, maxSeconds = 20) {
+  const deadline = Date.now() + maxSeconds * 1000;
+  while (Date.now() < deadline) {
+    const info = await isCdpReady(800);
+    if (info) return info;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return null;
+}
+
+export async function restartTunnelOnly({ isCdpReady }) {
+  if (!IS_LINUX) {
+    throw new Error('systemd SSH tunnel management is only supported on Linux.');
+  }
+  if (!IS_REMOTE_MODE || !TUNNEL_HOST) {
+    throw new Error('SSH tunnel is not configured. Set "mode": "remote" and "tunnelHost" in config.json.');
+  }
+  const res = systemctlUser(['restart', TUNNEL_UNIT]);
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || '').trim();
+    throw new Error(`Failed to restart ${TUNNEL_UNIT}: ${detail}`);
+  }
+  const cdp = await waitForCdp(isCdpReady, 15);
+  if (!cdp) {
+    throw new Error(
+      `${TUNNEL_UNIT} restarted, but remote Chrome CDP at ${CDP_URL} is not reachable.\n` +
+        `Check tunnel logs: agent-browser logs tunnel\n` +
+        `Check remote host: ssh ${TUNNEL_HOST} 'agent-browser status'`
+    );
+  }
+  return cdp;
+}
+
 export async function startChromeOnly({ isCdpReady }) {
+  if (IS_REMOTE_MODE) {
+    throw new Error(
+      `agent-browser is in remote mode (${TUNNEL_HOST || CDP_URL}); Chrome runs on the remote host, not locally.\n` +
+        (TUNNEL_HOST ? `To start Chrome on ${TUNNEL_HOST}: ssh ${TUNNEL_HOST} 'agent-browser chrome'` : '')
+    );
+  }
+
   if (IS_LINUX) {
     const res = systemctlUser(['start', CHROME_UNIT]);
     if (res.status !== 0) {
@@ -266,14 +321,13 @@ export async function startChromeOnly({ isCdpReady }) {
 
   if (IS_MAC) {
     ensureLaunchdStarted(CHROME_LABEL, CHROME_PLIST);
-    const deadline = Date.now() + 25000;
-    while (Date.now() < deadline) {
-      if (await isCdpReady(800)) return;
-      await new Promise((r) => setTimeout(r, 250));
+    const cdp = await waitForCdp(isCdpReady, 25);
+    if (!cdp) {
+      throw new Error(
+        `${CHROME_LABEL} started, but Chrome CDP did not become ready at ${CDP_URL} in time.\nCheck logs: agent-browser logs chrome`
+      );
     }
-    throw new Error(
-      `${CHROME_LABEL} started, but Chrome CDP did not become ready in time.\nCheck logs: agent-browser logs chrome`
-    );
+    return;
   }
 
   throw new Error(`Unsupported platform: ${PLATFORM}`);
@@ -285,6 +339,43 @@ export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
     if (existing && existing.connected) return existing;
 
     if (IS_LINUX) {
+      if (IS_REMOTE_MODE) {
+        if (TUNNEL_HOST) {
+          const tRes = systemctlUser(['start', TUNNEL_UNIT]);
+          if (tRes.status !== 0) {
+            const detail = (tRes.stderr || tRes.stdout || '').trim();
+            throw new Error(
+              `Failed to start ${TUNNEL_UNIT}.${detail ? `\n${detail}` : ''}\n` +
+                `Check logs: agent-browser logs tunnel`
+            );
+          }
+          const cdp = await waitForCdp(isCdpReady, 15);
+          if (!cdp) {
+            throw new Error(
+              `${TUNNEL_UNIT} is running, but remote Chrome CDP is not reachable at ${CDP_URL}.\n` +
+                `1) Check tunnel logs: agent-browser logs tunnel\n` +
+                `2) Check SSH & Chrome on ${TUNNEL_HOST}: ssh ${TUNNEL_HOST} 'agent-browser status'`
+            );
+          }
+        }
+        const res = systemctlUser(['start', DAEMON_UNIT]);
+        if (res.status !== 0) {
+          const detail = (res.stderr || res.stdout || '').trim();
+          throw new Error(
+            `Failed to start ${DAEMON_UNIT}.${detail ? `\n${detail}` : ''}\n` +
+              `Check logs: agent-browser logs daemon`
+          );
+        }
+        const health = await waitForHealth(20);
+        if (!health) {
+          throw new Error(
+            `${DAEMON_UNIT} started, but daemon socket ${SOCKET_PATH} did not become healthy.\n` +
+              `Check logs: agent-browser logs daemon`
+          );
+        }
+        return health;
+      }
+
       const res = systemctlUser(['start', DAEMON_UNIT]);
       if (res.status !== 0) {
         const detail = (res.stderr || res.stdout || '').trim();
@@ -304,7 +395,7 @@ export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
     }
 
     if (IS_MAC) {
-      if (!(await isCdpReady(800))) {
+      if (!IS_REMOTE_MODE && !(await isCdpReady(800))) {
         await startChromeOnly({ isCdpReady });
       }
       ensureLaunchdStarted(DAEMON_LABEL, DAEMON_PLIST);
@@ -324,7 +415,10 @@ export async function startServices({ getHealth, isCdpReady, waitForHealth }) {
 
 export async function stopServices() {
   if (IS_LINUX) {
-    const res = systemctlUser(['stop', DAEMON_UNIT, CHROME_UNIT]);
+    const units = IS_REMOTE_MODE
+      ? [DAEMON_UNIT, ...(TUNNEL_HOST ? [TUNNEL_UNIT] : [])]
+      : [DAEMON_UNIT, CHROME_UNIT];
+    const res = systemctlUser(['stop', ...units]);
     if (res.status !== 0) {
       const detail = (res.stderr || res.stdout || '').trim();
       throw new Error(`Failed to stop services: ${detail}`);
@@ -334,8 +428,9 @@ export async function stopServices() {
 
   if (IS_MAC) {
     bootoutLaunchd(DAEMON_LABEL);
-    bootoutLaunchd(CHROME_LABEL);
-    // Give processes a brief moment to release port/socket
+    if (!IS_REMOTE_MODE) {
+      bootoutLaunchd(CHROME_LABEL);
+    }
     await new Promise((r) => setTimeout(r, 400));
     return;
   }
@@ -345,6 +440,10 @@ export async function stopServices() {
 
 export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
   if (IS_LINUX) {
+    if (IS_REMOTE_MODE && TUNNEL_HOST && !unitIsActive(TUNNEL_UNIT)) {
+      systemctlUser(['start', TUNNEL_UNIT]);
+      await waitForCdp(isCdpReady, 10);
+    }
     const res = systemctlUser(['restart', DAEMON_UNIT]);
     if (res.status !== 0) {
       const detail = (res.stderr || res.stdout || '').trim();
@@ -358,7 +457,7 @@ export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
   }
 
   if (IS_MAC) {
-    if (!(await isCdpReady(800))) {
+    if (!IS_REMOTE_MODE && !(await isCdpReady(800))) {
       await startChromeOnly({ isCdpReady });
     }
     ensureLaunchdStarted(DAEMON_LABEL, DAEMON_PLIST, { restart: true });
@@ -374,12 +473,15 @@ export async function restartDaemonOnly({ isCdpReady, waitForHealth }) {
 
 export function followLogs(target) {
   if (IS_LINUX) {
-    let units = [CHROME_UNIT, DAEMON_UNIT];
+    let units = IS_REMOTE_MODE
+      ? [TUNNEL_UNIT, DAEMON_UNIT]
+      : [CHROME_UNIT, DAEMON_UNIT];
     if (target === 'chrome') units = [CHROME_UNIT];
+    else if (target === 'tunnel') units = [TUNNEL_UNIT];
     else if (target === 'daemon') units = [DAEMON_UNIT];
     else if (target === 'tray') units = [TRAY_UNIT];
     else if (target && target !== 'all') {
-      throw new Error(`Unknown log target "${target}". Use: chrome, daemon, tray, or all.`);
+      throw new Error(`Unknown log target "${target}". Use: chrome, tunnel, daemon, tray, or all.`);
     }
     const args = ['--user', '-n', '50', '-f'];
     for (const u of units) args.push('-u', u);
@@ -391,13 +493,15 @@ export function followLogs(target) {
     fs.mkdirSync(MAC_LOG_DIR, { recursive: true });
     const chromeLog = path.join(MAC_LOG_DIR, 'chrome.log');
     const daemonLog = path.join(MAC_LOG_DIR, 'daemon.log');
+    const trayLog = path.join(MAC_LOG_DIR, 'tray.log');
     let files = [chromeLog, daemonLog];
     if (target === 'chrome') files = [chromeLog];
     else if (target === 'daemon') files = [daemonLog];
-    else if (target === 'tray') {
-      throw new Error('Tray service is not used on macOS.');
+    else if (target === 'tray') files = [trayLog];
+    else if (target === 'tunnel') {
+      throw new Error('tunnel logs are only used in Linux remote mode.');
     } else if (target && target !== 'all') {
-      throw new Error(`Unknown log target "${target}". Use: chrome, daemon, or all.`);
+      throw new Error(`Unknown log target "${target}". Use: chrome, daemon, tray, or all.`);
     }
     for (const f of files) {
       if (!fs.existsSync(f)) fs.writeFileSync(f, '', 'utf8');

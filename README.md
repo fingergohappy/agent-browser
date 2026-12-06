@@ -1,140 +1,168 @@
 # agent-browser
 
-Shared persistent Chrome (`--headless=new`) + lightweight Node/Playwright CDP daemon + authenticated web **Remote Viewer** + Linux `systemd --user` & macOS `launchd` services + optional Linux desktop tray icon + Agent Skill.
+Shared persistent Chrome + lightweight Node/Playwright CDP daemon + cross-platform Linux (`systemd --user`) & macOS (`launchd`) services + native macOS AppKit menu bar tray + SSH tunnel remote-CDP mode + optional authenticated web Remote Viewer + Agent Skill.
 
-## Why
+## Recommended Topology (macOS Browser + Headless Linux Agents)
 
-- **No `@playwright/mcp` layer**: One thin Node daemon holds a single `chromium.connectOverCDP` connection over a local Unix socket, avoiding zombie MCP sessions, memory bloat, `127.0.0.1` Host-header 403s, and `.playwright-mcp/` repo pollution.
-- **Headless & monitor-free**: Chrome runs with `--headless=new` using your persistent profile (`~/.mcp-profiles/agent`), so it runs reliably on headless Linux servers and silently in the background on macOS without needing X11/Wayland or popping up desktop windows.
-- **Remote View & Control (desktop + mobile)**: Built-in CDP screencast viewer (`Page.startScreencast` + `Input.dispatch*`) lets you watch agents work and take over anytime (login, 2FA, CAPTCHA, clicking, scrolling, Chinese/IME typing, tab switching, copy/paste, file upload/download, JS dialogs) from a laptop or phone over Tailscale/LAN.
-- **Survives agent exit**: Chrome and Daemon run as independent `systemd --user` units (Linux) or `launchd` LaunchAgents (macOS). First CLI call starts them on demand, detached from the calling agent's shell/tmux pane.
-- **Multi-agent tab isolation**: Each agent session (defaulting to `TMUX_PANE` or `--session <name>`) binds to its own `Page` reference (`t1`, `t2`, ...). Closing one tab does not shift other agents' bindings.
+```
+┌──────────────────────────────────────────────┐
+│ macOS (mbp — visible screen)                 │
+│  • GUI Chrome (~/.mcp-profiles/agent)        │
+│    CDP strictly on 127.0.0.1:<cdpPort>       │
+│  • Playwright CDP Daemon (launchd)           │
+│  • Native AppKit Menu Bar Tray (launchd)     │
+└──────────────────────▲───────────────────────┘
+                       │ ssh -N -L 127.0.0.1:9222:127.0.0.1:<mbpPort> mbp
+                       │ (agent-browser-tunnel.service, auto-reconnect)
+┌──────────────────────┴───────────────────────┐
+│ Linux (headless server — agents only)        │
+│  • Playwright CDP Daemon (systemd --user)    │
+│    connects to local 127.0.0.1:9222          │
+│  • agent-browser CLI (unchanged for agents)  │
+│  • Local agent-browser-chrome.service OFF    │
+└──────────────────────────────────────────────┘
+```
+
+- **Why this works cleanly**:
+  - Chrome runs with a real GUI window on macOS, so you watch agents live and take over directly (login, 2FA, CAPTCHA) on your Mac screen.
+  - CDP (`127.0.0.1:<port>`) is **never exposed on Tailscale or LAN** — all cross-host traffic travels over an authenticated, encrypted SSH tunnel (`ssh -L`).
+  - Linux runs its own Playwright daemon against the tunneled `127.0.0.1:9222`, so `agent-browser screenshot /tmp/out.png` and truncated `snapshot` files land directly on Linux's filesystem, and Linux agents keep using the exact same CLI commands.
 
 ## Install
 
-### Linux (headless server or desktop)
+### 1. macOS (Browser Host: Chrome + Daemon + Native Menu Bar Tray)
 
-Requires Node.js >= 18 and Google Chrome / Chromium.
-
-```bash
-./scripts/install.sh
-```
-
-This installs:
-- `playwright-core` (with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`; uses system Chrome)
-- CLI wrapper at `~/.local/bin/agent-browser`
-- Auto-generated remote viewer token at `~/.config/agent-browser/viewer-token` (`0600`)
-- `systemd --user` units in `~/.config/systemd/user/` (`chrome` & `daemon` on-demand; `tray` only enabled when a graphical display is present and exits cleanly without affecting Chrome/Daemon on headless hosts)
-- SVG icons and `.desktop` launcher
-- Skill symlinks at `~/.claude/skills/agent-browser` and `~/.gemini/config/skills/agent-browser`
-
-### macOS (Apple Silicon / Intel)
-
-Requires Node.js >= 18 (e.g. `brew install node` or `asdf`/`mise`) and Google Chrome (`/Applications/Google Chrome.app`) or Chromium.
+Requirements:
+- Node.js >= 18 (`asdf`, `mise`, or Homebrew)
+- Google Chrome (`/Applications/Google Chrome.app`) or Chromium
+- Xcode Command Line Tools (`clang`, pre-installed or via `xcode-select --install`) for the native menu bar tray
 
 ```bash
 ./scripts/install.sh
 ```
 
-This installs:
-- `playwright-core` (no bundled Chromium download)
-- CLI wrapper at `~/.local/bin/agent-browser` (make sure `~/.local/bin` is in your `PATH`, e.g. `export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`)
-- Auto-generated remote viewer token at `~/.config/agent-browser/viewer-token` (`0600`)
-- `launchd` LaunchAgents in `~/Library/LaunchAgents/`:
-  - `com.agent-browser.chrome.plist` (on-demand)
-  - `com.agent-browser.daemon.plist` (on-demand, auto-restarts on unexpected exit)
-- Logs directory at `~/Library/Logs/agent-browser/` (`agent-browser logs [chrome|daemon]`)
+What this installs:
+- `playwright-core` (`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`; uses system Chrome)
+- CLI wrapper at `~/.local/bin/agent-browser` (ensure `export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`)
+- Native macOS AppKit menu bar tray compiled locally in ~2s with `clang -fobjc-arc -O2 -framework Cocoa` to `~/.local/libexec/agent-browser/agent-browser-tray` (works natively on both Intel x86_64 and Apple Silicon; zero external dependencies, avoids Apple CLT `SwiftBridging` modulemap issues on older macOS installations)
+- `launchd` LaunchAgents (`RunAtLoad=true`, auto-start on macOS login) in `~/Library/LaunchAgents/`:
+  - `com.agent-browser.chrome.plist` — GUI Chrome with persistent `~/.mcp-profiles/agent`, CDP on `127.0.0.1` only
+  - `com.agent-browser.daemon.plist` — Playwright CDP daemon
+  - `com.agent-browser.tray.plist` — Menu bar status icon (Running / Stopped / Error, Chrome & Daemon status, tab & session count, Linux SSH tunnel indicator, Start/Stop/Restart, Open Logs, Open Viewer if enabled)
+- Logs in `~/Library/Logs/agent-browser/` (`chrome.log`, `daemon.log`, `tray.log`)
 - Skill symlinks at `~/.claude/skills/agent-browser` and `~/.gemini/config/skills/agent-browser`
 
-> Note: On macOS, no system tray service is installed (`agent-browser status` reports `Tray: n/a (macOS)`). Use `agent-browser start|stop|status|viewer` or open the Remote Viewer web UI instead.
+> **Port conflict note**: Default CDP port is `9222`. If `9222` is already used by another Chrome profile on your Mac, set `"cdpPort": 9225` (or any free port) in `~/.config/agent-browser/config.json` before running `./scripts/install.sh`.
+>
+> **Gatekeeper note**: Because `install.sh` compiles `agent-browser-tray` locally with `clang`, macOS does not attach a quarantine flag and Gatekeeper will not block it. If you ever copy a precompiled binary from another machine and macOS blocks it, open **System Settings → Privacy & Security** and click **Allow Anyway** (or run `xattr -d com.apple.quarantine ~/.local/libexec/agent-browser/agent-browser-tray`).
 
-## Remote Viewer
+### 2. Linux — Remote Mode (Headless Server Connecting to macOS via SSH Tunnel)
 
-Start the browser & daemon (or let any agent command auto-start it):
+Requirements:
+- Passwordless SSH access to your Mac (e.g. `ssh mbp` configured in `~/.ssh/config`, `BatchMode=yes` working).
+- Node.js >= 18 (local Chrome is **not** required in remote mode).
 
 ```bash
-agent-browser start
-agent-browser viewer            # Show listening URLs and token file path
-agent-browser viewer --print-url  # Print one-click URL with ?token=...
+# If macOS uses default CDP port 9222:
+./scripts/install.sh --remote mbp
+
+# If macOS uses a custom CDP port (e.g. 9225) while keeping Linux local port 9222:
+./scripts/install.sh --remote mbp --remote-port 9225 --cdp-port 9222
 ```
 
-Open the URL from your MacBook or phone (over Tailscale or configured LAN IP):
-- Opening `http://<host>:9223/?token=<TOKEN>` validates the token, stores an `HttpOnly; SameSite=Strict` session cookie, and immediately redirects to `/` so the token is stripped from browser history.
-- Opening `http://<host>:9223/` without a cookie shows a token login page.
-- **Controls**:
-  - Top tab bar shows all open tabs (`t1`, `t2`, ...) with agent session owner badges, `+` new tab, and `×` close tab (closing the last tab automatically opens a fresh `about:blank` tab so Chrome stays alive).
-  - Address bar + Back / Forward / Reload.
-  - **Chinese / IME & Mobile keyboard**: On desktop, click the canvas and type directly (supports CJK IME composition and `Ctrl/Cmd+V` paste, `Ctrl/Cmd+C` copy, `Ctrl/Cmd+A/X/Z`). On mobile (or when preferred), tap **`⌨ Input`** to open the inline text/IME bar + quick keys (`Enter`, `Bksp`, `Tab`, `Esc`, `Paste`).
-  - **Touch**: Tap to click, long-press for right-click, swipe to scroll; toggle **`Scroll` / `Drag`** for dragging sliders or text selection.
-  - **File upload & download**: Clicking `<input type="file">` opens a remote upload modal; browser downloads appear under the `⇩` Downloads button.
-  - **JS dialogs**: `alert` / `confirm` / `prompt` appear as interactive modals when a viewer is connected (and continue auto-dismissing when no viewer is connected).
+What this installs:
+- Persists `"mode": "remote"`, `"tunnelHost"`, `"tunnelRemotePort"`, `"cdpPort"` to `~/.config/agent-browser/config.json` (`0600`)
+- Installs & enables `agent-browser-tunnel.service` (`ssh -N -T -L 127.0.0.1:<cdpPort>:127.0.0.1:<remotePort> <host>` with `Restart=always`, `StartLimitIntervalSec=0`, `ServerAliveInterval=15`)
+- Installs & enables remote `agent-browser-daemon.service` (depends on `agent-browser-tunnel.service`, **not** local Chrome)
+- Stops & disables local `agent-browser-chrome.service` so it never fails/restarts on a headless server
+- Skips GTK tray when no `DISPLAY`/`WAYLAND_DISPLAY` is present
 
-### Known limitations of CDP Screencast
-- Streams page viewports only (not Chrome's native DevTools or extension popups).
-- Native OS `<select>` dropdown popups may not render in the compositor stream (DOM-based selects and keyboard navigation work normally).
-- Audio is not streamed.
+### 3. Linux — Local Mode (Optional: Standalone Headless or Desktop Chrome)
 
-## Configuration & Defaults
+```bash
+./scripts/install.sh --local
+```
+- Installs `agent-browser-chrome.service` (uses `--headless=new` by default on Linux; set `"headless": false` for desktop GUI), `agent-browser-daemon.service`, optional desktop tray, and `.desktop` launcher.
 
-Settings can be configured via `~/.config/agent-browser/config.json` or environment variables (env vars take precedence over `config.json`).
+## Troubleshooting the SSH Tunnel (Linux ↔ macOS)
 
-Example `~/.config/agent-browser/config.json`:
+If an agent reports `Chrome CDP not ready` or `connection refused` on Linux:
+
+1. **Check overall status on Linux**:
+   ```bash
+   agent-browser status
+   ```
+   Verify `Tunnel: active`, `CDP: http://127.0.0.1:9222 (ready - Chrome/...)`, and `Daemon: active`.
+2. **Inspect tunnel & daemon logs**:
+   ```bash
+   agent-browser logs tunnel
+   agent-browser logs daemon
+   ```
+3. **Check SSH connectivity & remote Chrome on macOS**:
+   ```bash
+   ssh -o BatchMode=yes mbp 'agent-browser status'
+   ```
+   - If `mbp` was asleep or SSH key wasn't loaded, wake `mbp` and let `agent-browser-tunnel.service` auto-reconnect (retries every 5s), or run:
+     ```bash
+     agent-browser restart-tunnel && agent-browser restart-daemon
+     ```
+   - If Chrome on `mbp` was quit manually, start it from the macOS menu bar tray (**启动服务**) or via `ssh mbp 'agent-browser start'`.
+
+## Optional: Built-in Web Remote Viewer (CDP Screencast)
+
+Disabled by default (`"viewerEnabled": false`) because macOS already provides a native screen. To enable remote viewing/control from a phone or another laptop via web browser, add to `~/.config/agent-browser/config.json`:
+
 ```json
 {
-  "headless": true,
-  "cdpPort": 9222,
-  "windowSize": "1440,900",
   "viewerEnabled": true,
   "viewerPort": 9223,
-  "viewerHosts": "auto",
-  "viewerQuality": 75
+  "viewerHosts": "auto"
 }
 ```
 
+Then restart the daemon (`agent-browser restart-daemon`) and run:
+```bash
+agent-browser viewer              # Show listening URLs and token file path
+agent-browser viewer --print-url  # Print one-click login URL with ?token=...
+```
+- Defaults to binding `127.0.0.1` + Tailscale IPv4 only (never `0.0.0.0`).
+- Auth token is auto-generated at `~/.config/agent-browser/viewer-token` (`0600`), validated in constant time, stored as an `HttpOnly; SameSite=Strict` cookie (302-stripping `?token=` from URL history), with per-IP rate limiting and Origin CSRF checks.
+
+## Configuration & Defaults
+
+Configured via `~/.config/agent-browser/config.json` or `AGENT_BROWSER_*` environment variables (env vars override `config.json`).
+
 | Setting | Environment Variable | `config.json` key | Default |
 |---|---|---|---|
-| Persistent profile dir | `AGENT_BROWSER_PROFILE` | `profileDir` | `~/.mcp-profiles/agent` |
-| Chrome CDP port (`127.0.0.1` only) | `AGENT_BROWSER_CDP_PORT` | `cdpPort` | `9222` |
-| Headless mode (`--headless=new`) | `AGENT_BROWSER_HEADLESS` | `headless` | `true` (`1`) |
+| Operating mode | `AGENT_BROWSER_MODE` | `mode` | `remote` if `tunnelHost` set, else `local` |
+| Persistent Chrome profile | `AGENT_BROWSER_PROFILE` | `profileDir` | `~/.mcp-profiles/agent` |
+| Local CDP bind host | `AGENT_BROWSER_CDP_HOST` | `cdpHost` | `127.0.0.1` |
+| Local CDP port | `AGENT_BROWSER_CDP_PORT` | `cdpPort` | `9222` |
+| Full CDP URL override | `AGENT_BROWSER_CDP_URL` | `cdpUrl` | `http://<cdpHost>:<cdpPort>` |
+| SSH tunnel target host | `AGENT_BROWSER_TUNNEL_HOST` | `tunnelHost` | `""` (unset) |
+| Remote Chrome CDP port | `AGENT_BROWSER_TUNNEL_REMOTE_PORT` | `tunnelRemotePort` | Same as `cdpPort` (`9222`) |
+| Extra SSH tunnel flags | `AGENT_BROWSER_SSH_ARGS` | `sshArgs` | `[]` |
+| Headless Chrome (`--headless=new`) | `AGENT_BROWSER_HEADLESS` | `headless` | `false` on macOS (GUI), `true` on Linux |
 | Initial Chrome window size | `AGENT_BROWSER_WINDOW_SIZE` | `windowSize` | `1440,900` |
 | Chrome binary path | `AGENT_BROWSER_BIN` | `chromeBin` | Auto-detected per OS |
-| Extra Chrome flags | `AGENT_BROWSER_CHROME_ARGS` | `chromeArgs` | `[]` |
-| Enable Remote Viewer | `AGENT_BROWSER_VIEWER_ENABLED` | `viewerEnabled` | `true` (`1`) |
+| Enable optional Remote Viewer | `AGENT_BROWSER_VIEWER_ENABLED` | `viewerEnabled` | `false` |
 | Remote Viewer port | `AGENT_BROWSER_VIEWER_PORT` | `viewerPort` | `9223` |
 | Remote Viewer bind hosts | `AGENT_BROWSER_VIEWER_HOST` | `viewerHosts` | `auto` (`127.0.0.1` + Tailscale IPv4) |
-| Remote Viewer auth token | `AGENT_BROWSER_VIEWER_TOKEN` | `viewerToken` | `~/.config/agent-browser/viewer-token` (auto-generated, `0600`) |
-| Stream JPEG quality (20–95) | `AGENT_BROWSER_VIEWER_QUALITY` | `viewerQuality` | `75` |
-| Download staging dir | `AGENT_BROWSER_DOWNLOAD_DIR` | `downloadDir` | `~/.cache/agent-browser/downloads` |
-| Config directory | `AGENT_BROWSER_CONFIG_DIR` | — | `~/.config/agent-browser` |
-
-`viewerHosts` / `AGENT_BROWSER_VIEWER_HOST` values:
-- `auto` (default): binds `127.0.0.1` + auto-detected Tailscale IPv4 (`100.64.0.0/10` on `tailscale*`/`utun*`). Never binds `0.0.0.0` by default.
-- `lan`: binds `127.0.0.1` + Tailscale IPv4 + private LAN IPv4s (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
-- `localhost`: binds `127.0.0.1` only.
-- Explicit IP(s): comma-separated string or JSON array, e.g. `"127.0.0.1,10.77.88.105"`.
-
-## Security Model
-
-- **CDP (`127.0.0.1:9222`)** always binds loopback only.
-- **Daemon Unix socket** is `0600` inside a `0700` user runtime directory.
-- **Remote Viewer** defaults to `127.0.0.1` + Tailscale interface only (never `0.0.0.0` unless explicitly configured), requires the random secret token in `~/.config/agent-browser/viewer-token` (`0600`, never committed to git), compares tokens in constant time, rate-limits failed auth attempts per IP, uses `HttpOnly; SameSite=Strict` cookies, and rejects cross-origin WebSocket/POST requests.
-- Rotate the token anytime with:
-  ```bash
-  agent-browser viewer --rotate-token && agent-browser restart-daemon
-  ```
+| Remote Viewer auth token | `AGENT_BROWSER_VIEWER_TOKEN` | `viewerToken` | `~/.config/agent-browser/viewer-token` (`0600`) |
 
 ## Common Commands
 
 ```bash
 agent-browser status
+agent-browser start | stop | restart | restart-daemon | restart-tunnel | chrome | toggle
+agent-browser logs [chrome|tunnel|daemon|tray]
 agent-browser viewer [--print-url | --token | --rotate-token]
-agent-browser start | stop | restart | restart-daemon | chrome | toggle
-agent-browser logs [chrome|daemon|tray]
 
 agent-browser open https://example.com
 agent-browser new-tab https://example.com
 agent-browser tabs
 agent-browser select t1 [--focus]
+agent-browser focus
 agent-browser snapshot [--depth N]
 agent-browser find "Sign in"
 agent-browser click e12

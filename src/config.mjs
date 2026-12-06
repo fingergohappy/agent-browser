@@ -61,7 +61,7 @@ export function resolveRuntimeDir() {
   }
   // macOS: keep Unix socket path well below 104-byte sun_path limit.
   const homeRun = path.join(HOME, '.cache', 'agent-browser', 'run');
-  if (Buffer.byteLength(path.join(homeRun, 'agent-browser', 'daemon.sock')) < 96) {
+  if (Buffer.byteLength(path.join(homeRun, 'daemon.sock')) < 96) {
     return homeRun;
   }
   return `/tmp/ab-${UID}`;
@@ -91,15 +91,61 @@ export const PROFILE_DIR =
   process.env.AGENT_BROWSER_PROFILE ||
   USER_CONFIG.profileDir ||
   path.join(HOME, '.mcp-profiles', 'agent');
+
+export const CDP_HOST = String(
+  process.env.AGENT_BROWSER_CDP_HOST || USER_CONFIG.cdpHost || '127.0.0.1'
+).trim();
 export const CDP_PORT = parsePort(
   process.env.AGENT_BROWSER_CDP_PORT ?? USER_CONFIG.cdpPort,
   9222
 );
-export const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
+export const CDP_URL = String(
+  process.env.AGENT_BROWSER_CDP_URL || USER_CONFIG.cdpUrl || `http://${CDP_HOST}:${CDP_PORT}`
+).replace(/\/+$/, '');
+
+// Remote SSH tunnel configuration (e.g. Linux agents driving Chrome running on macOS over ssh -L)
+export const TUNNEL_HOST = String(
+  process.env.AGENT_BROWSER_TUNNEL_HOST ?? USER_CONFIG.tunnelHost ?? ''
+).trim();
+export const TUNNEL_REMOTE_PORT = parsePort(
+  process.env.AGENT_BROWSER_TUNNEL_REMOTE_PORT ?? USER_CONFIG.tunnelRemotePort,
+  CDP_PORT
+);
+export const TUNNEL_REMOTE_HOST = String(
+  process.env.AGENT_BROWSER_TUNNEL_REMOTE_HOST || USER_CONFIG.tunnelRemoteHost || '127.0.0.1'
+).trim();
+export const TUNNEL_SSH_ARGS = (() => {
+  if (process.env.AGENT_BROWSER_SSH_ARGS) {
+    return process.env.AGENT_BROWSER_SSH_ARGS.split(/\s+/).filter(Boolean);
+  }
+  if (Array.isArray(USER_CONFIG.sshArgs)) {
+    return USER_CONFIG.sshArgs.map(String).filter(Boolean);
+  }
+  return [];
+})();
+
+export function resolveMode({ envMode, configMode, tunnelHost } = {}) {
+  const raw = String(envMode || configMode || '').trim().toLowerCase();
+  if (raw === 'remote' || raw === 'local') return raw;
+  return tunnelHost ? 'remote' : 'local';
+}
+
+export const MODE = resolveMode({
+  envMode: process.env.AGENT_BROWSER_MODE,
+  configMode: USER_CONFIG.mode,
+  tunnelHost: TUNNEL_HOST,
+});
+export const IS_REMOTE_MODE = MODE === 'remote';
+
+// Default to GUI Chrome on macOS (user views & interacts directly on screen),
+// and headless=new on Linux servers (can be overridden via config/env).
+export function defaultHeadlessForPlatform(platform = PLATFORM) {
+  return platform !== 'darwin';
+}
 
 export const CHROME_HEADLESS = parseBool(
   process.env.AGENT_BROWSER_HEADLESS ?? USER_CONFIG.headless,
-  true
+  defaultHeadlessForPlatform(PLATFORM)
 );
 export const CHROME_WINDOW_SIZE = String(
   process.env.AGENT_BROWSER_WINDOW_SIZE || USER_CONFIG.windowSize || '1440,900'
@@ -116,9 +162,10 @@ export const CHROME_EXTRA_ARGS = (() => {
   return [];
 })();
 
+// Optional CDP web screencast viewer (disabled by default; enable via viewerEnabled: true)
 export const VIEWER_ENABLED = parseBool(
   process.env.AGENT_BROWSER_VIEWER_ENABLED ?? USER_CONFIG.viewerEnabled,
-  true
+  false
 );
 export const VIEWER_PORT = parsePort(
   process.env.AGENT_BROWSER_VIEWER_PORT ?? USER_CONFIG.viewerPort,
@@ -135,15 +182,18 @@ export const VIEWER_QUALITY = clampInt(
 
 // Linux systemd unit names
 export const CHROME_UNIT = 'agent-browser-chrome.service';
+export const TUNNEL_UNIT = 'agent-browser-tunnel.service';
 export const DAEMON_UNIT = 'agent-browser-daemon.service';
 export const TRAY_UNIT = 'agent-browser-tray.service';
 
 // macOS launchd labels & paths
 export const CHROME_LABEL = 'com.agent-browser.chrome';
 export const DAEMON_LABEL = 'com.agent-browser.daemon';
+export const TRAY_LABEL = 'com.agent-browser.tray';
 export const LAUNCH_AGENTS_DIR = path.join(HOME, 'Library', 'LaunchAgents');
 export const CHROME_PLIST = path.join(LAUNCH_AGENTS_DIR, `${CHROME_LABEL}.plist`);
 export const DAEMON_PLIST = path.join(LAUNCH_AGENTS_DIR, `${DAEMON_LABEL}.plist`);
+export const TRAY_PLIST = path.join(LAUNCH_AGENTS_DIR, `${TRAY_LABEL}.plist`);
 export const MAC_LOG_DIR = path.join(HOME, 'Library', 'Logs', 'agent-browser');
 
 export const DEFAULT_ACTION_TIMEOUT = 15000;
@@ -313,6 +363,42 @@ export function ensureViewerToken(opts = {}) {
 export function rotateViewerToken(tokenFile = TOKEN_FILE) {
   const token = generateViewerToken();
   return writeViewerToken(token, tokenFile);
+}
+
+export function buildTunnelSshArgs({
+  localHost = CDP_HOST,
+  localPort = CDP_PORT,
+  remoteHost = TUNNEL_REMOTE_HOST,
+  remotePort = TUNNEL_REMOTE_PORT,
+  tunnelHost = TUNNEL_HOST,
+  extraArgs = TUNNEL_SSH_ARGS,
+} = {}) {
+  if (!tunnelHost) {
+    throw new Error(
+      'SSH tunnel host is not configured. Set "tunnelHost" in ~/.config/agent-browser/config.json or AGENT_BROWSER_TUNNEL_HOST.'
+    );
+  }
+  // Always bind local end to loopback unless explicitly configured otherwise
+  const bindHost = localHost || '127.0.0.1';
+  const targetHost = remoteHost || '127.0.0.1';
+  return [
+    '-N',
+    '-T',
+    '-o',
+    'ExitOnForwardFailure=yes',
+    '-o',
+    'ServerAliveInterval=15',
+    '-o',
+    'ServerAliveCountMax=3',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'BatchMode=yes',
+    '-L',
+    `${bindHost}:${localPort}:${targetHost}:${remotePort}`,
+    ...extraArgs,
+    tunnelHost,
+  ];
 }
 
 export function resolveChromeBinary(override = CHROME_BIN, platform = PLATFORM) {

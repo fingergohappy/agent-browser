@@ -1,0 +1,15 @@
+[Unit]
+Description=Agent Browser SSH Tunnel to Remote Chrome CDP
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=@NODE_BIN@ @PROJECT_DIR@/src/tunnel-launcher.mjs
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
