@@ -198,7 +198,7 @@ agent-browser viewer [--print-url | --token | --rotate-token]
 
 agent-browser open https://example.com
 agent-browser new-tab https://example.com
-agent-browser tabs
+agent-browser tabs [--mine]
 agent-browser select t1 [--focus]
 agent-browser focus
 agent-browser snapshot [--depth N]

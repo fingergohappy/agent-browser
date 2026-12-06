@@ -20,6 +20,7 @@ import {
   VIEWER_ENABLED,
 } from './config.mjs';
 import { startRpcServer } from './rpc-server.mjs';
+import { SessionStore } from './sessions.mjs';
 import { startViewerServer } from './viewer.mjs';
 
 const MAX_LOG_ENTRIES = 200;
@@ -41,8 +42,12 @@ const idByTab = new WeakMap();
 const consoleLogs = new WeakMap();
 /** @type {WeakMap<import('playwright-core').Page, Array<object>>} */
 const networkLogs = new WeakMap();
-/** @type {Map<string, string>} sessionName -> tabId */
-const sessions = new Map();
+const sessionStore = new SessionStore();
+
+function isLiveTab(tabId) {
+  const p = tabById.get(tabId);
+  return Boolean(p && !p.isClosed());
+}
 
 function ensureDirs() {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
@@ -111,29 +116,18 @@ function registerPage(page) {
 
   page.on('close', () => {
     tabById.delete(tabId);
-    for (const [sess, boundId] of sessions.entries()) {
-      if (boundId === tabId) {
-        sessions.delete(sess);
-      }
-    }
+    sessionStore.onTabClosed(tabId);
   });
 
   return tabId;
 }
 
 function ownersOfTab(tabId) {
-  const owners = [];
-  for (const [sess, boundId] of sessions.entries()) {
-    if (boundId === tabId) owners.push(sess);
-  }
-  return owners;
+  return sessionStore.ownersOfTab(tabId);
 }
 
 function isTabOwned(tabId) {
-  for (const boundId of sessions.values()) {
-    if (boundId === tabId) return true;
-  }
-  return false;
+  return sessionStore.isTabOwned(tabId);
 }
 
 async function listTabs() {
@@ -168,13 +162,13 @@ async function resolvePageForSession(sessionName, explicitTabId, mode = 'read') 
     return { tabId: explicitTabId, page: p };
   }
 
-  const boundId = sessions.get(sessionName);
+  const boundId = sessionStore.getActiveTab(sessionName, isLiveTab);
   if (boundId) {
     const p = tabById.get(boundId);
     if (p && !p.isClosed()) {
       return { tabId: boundId, page: p };
     }
-    sessions.delete(sessionName);
+    sessionStore.onTabClosed(boundId);
   }
 
   // Unbound session
@@ -182,13 +176,13 @@ async function resolvePageForSession(sessionName, explicitTabId, mode = 'read') 
     // Claim an unbound about:blank tab if one exists; otherwise open a fresh tab
     for (const [tabId, p] of tabById.entries()) {
       if (!p.isClosed() && !isTabOwned(tabId) && p.url() === 'about:blank') {
-        sessions.set(sessionName, tabId);
+        sessionStore.bind(sessionName, tabId);
         return { tabId, page: p };
       }
     }
     const page = await context.newPage();
     const tabId = registerPage(page);
-    sessions.set(sessionName, tabId);
+    sessionStore.bind(sessionName, tabId);
     return { tabId, page };
   }
 
@@ -204,7 +198,7 @@ async function resolvePageForSession(sessionName, explicitTabId, mode = 'read') 
     // Prefer a non-blank unbound tab if present, else the most recent unbound tab
     const nonBlank = unbound.filter((x) => x.page.url() !== 'about:blank');
     const chosen = nonBlank.length > 0 ? nonBlank[nonBlank.length - 1] : unbound[unbound.length - 1];
-    sessions.set(sessionName, chosen.tabId);
+    sessionStore.bind(sessionName, chosen.tabId);
     return chosen;
   }
 
@@ -263,14 +257,20 @@ async function handleCommand(body, ctx = {}) {
 
   switch (command) {
     case 'tabs': {
-      const tabs = await listTabs();
-      return { ok: true, session, currentTab: sessions.get(session) || null, tabs };
+      let tabs = await listTabs();
+      const currentTab = sessionStore.getActiveTab(session, isLiveTab);
+      const ownedTabs = sessionStore.getOwnedTabs(session, isLiveTab);
+      if (args.mine) {
+        const mineSet = new Set(ownedTabs);
+        tabs = tabs.filter((t) => mineSet.has(t.tabId));
+      }
+      return { ok: true, session, currentTab, ownedTabs, tabs };
     }
 
     case 'new-tab': {
       const page = await context.newPage();
       const tabId = registerPage(page);
-      sessions.set(session, tabId);
+      sessionStore.bind(session, tabId);
       if (args.url) {
         await page.goto(args.url, {
           waitUntil: args.wait || 'domcontentloaded',
@@ -278,7 +278,14 @@ async function handleCommand(body, ctx = {}) {
         });
       }
       const title = await page.title().catch(() => '');
-      return { ok: true, session, tabId, url: page.url(), title };
+      return {
+        ok: true,
+        session,
+        tabId,
+        ownedTabs: sessionStore.getOwnedTabs(session, isLiveTab),
+        url: page.url(),
+        title,
+      };
     }
 
     case 'select': {
@@ -287,12 +294,19 @@ async function handleCommand(body, ctx = {}) {
       if (!p || p.isClosed()) {
         throw new Error(`Tab "${targetTabId}" not found.`);
       }
-      sessions.set(session, targetTabId);
+      sessionStore.bind(session, targetTabId);
       if (args.focus) {
         await p.bringToFront();
       }
       const title = await p.title().catch(() => '');
-      return { ok: true, session, tabId: targetTabId, url: p.url(), title };
+      return {
+        ok: true,
+        session,
+        tabId: targetTabId,
+        ownedTabs: sessionStore.getOwnedTabs(session, isLiveTab),
+        url: p.url(),
+        title,
+      };
     }
 
     case 'focus': {
@@ -302,23 +316,35 @@ async function handleCommand(body, ctx = {}) {
     }
 
     case 'close': {
-      const targetTabId = args.targetTabId || tab || sessions.get(session);
+      const targetTabId = args.targetTabId || tab || sessionStore.getActiveTab(session, isLiveTab);
       if (!targetTabId) {
         return { ok: true, session, closed: null, message: `Session "${session}" has no bound tab.` };
       }
       const p = tabById.get(targetTabId);
       if (!p || p.isClosed()) {
-        sessions.delete(session);
         tabById.delete(targetTabId);
-        return { ok: true, session, closed: targetTabId, message: 'Tab was already closed.' };
+        sessionStore.onTabClosed(targetTabId);
+        return {
+          ok: true,
+          session,
+          closed: targetTabId,
+          currentTab: sessionStore.getActiveTab(session, isLiveTab),
+          ownedTabs: sessionStore.getOwnedTabs(session, isLiveTab),
+          message: 'Tab was already closed.',
+        };
       }
       const url = p.url();
       await p.close();
       tabById.delete(targetTabId);
-      if (sessions.get(session) === targetTabId) {
-        sessions.delete(session);
-      }
-      return { ok: true, session, closed: targetTabId, url };
+      sessionStore.onTabClosed(targetTabId);
+      return {
+        ok: true,
+        session,
+        closed: targetTabId,
+        url,
+        currentTab: sessionStore.getActiveTab(session, isLiveTab),
+        ownedTabs: sessionStore.getOwnedTabs(session, isLiveTab),
+      };
     }
 
     case 'open': {
@@ -824,8 +850,19 @@ async function main() {
   for (const p of context.pages()) {
     registerPage(p);
   }
-  context.on('page', (p) => {
-    registerPage(p);
+  context.on('page', async (p) => {
+    const tabId = registerPage(p);
+    try {
+      const opener = await p.opener();
+      if (!opener || sessionStore.isTabOwned(tabId)) return;
+      const openerTabId = idByTab.get(opener);
+      if (!openerTabId) return;
+      for (const owner of sessionStore.ownersOfTab(openerTabId)) {
+        sessionStore.claimOnly(owner, tabId);
+      }
+    } catch {
+      // ignore if popup closed immediately
+    }
   });
 
   browser.on('disconnected', () => {
@@ -862,7 +899,7 @@ async function main() {
       cdpUrl: CDP_URL,
       connected: Boolean(browser && context),
       tabsCount: liveTabs,
-      sessionsCount: sessions.size,
+      sessionsCount: sessionStore.size,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
       viewer: viewer ? viewer.getStatus() : { enabled: false },
       rpc: rpcServer ? rpcServer.getStatus() : { enabled: false },

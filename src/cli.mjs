@@ -109,6 +109,7 @@ const BOOL_FLAGS = new Set([
   '--no-auto-start',
   '--notify',
   '--focus',
+  '--mine',
   '--regex',
   '--full-page',
   '--dblclick',
@@ -197,8 +198,8 @@ Service commands (managed via systemd --user on Linux, launchd on macOS):
   logs [chrome|tunnel|daemon|tray]  Follow service logs
 
 Tab & session commands:
-  tabs                   List open tabs and session owners
-  new-tab [url]          Open a new tab and bind current session to it
+  tabs [--mine]          List open tabs and session owners (--mine: only current session's tabs)
+  new-tab [url]          Open a new tab and bind current session to it (keeps prior owned tabs)
   select <tabId> [--focus]   Bind current session to an existing tab
   focus                  Bring current session's tab to front
   close [tabId]          Close current session's tab (or specified tab)
@@ -620,14 +621,18 @@ export async function run(argv) {
 
   switch (cmd) {
     case 'tabs': {
-      const data = await sendCommand('tabs', common);
+      const data = await sendCommand('tabs', {
+        ...common,
+        args: { mine: Boolean(flags.mine) },
+      });
       return output(flags, data, (d) => {
         if (!d.tabs.length) {
-          console.log('(no open tabs)');
+          console.log(flags.mine ? '(no tabs owned by current session)' : '(no open tabs)');
           return;
         }
+        const ownedSet = new Set(d.ownedTabs || []);
         for (const t of d.tabs) {
-          const mark = t.tabId === d.currentTab ? '*' : ' ';
+          const mark = t.tabId === d.currentTab ? '*' : ownedSet.has(t.tabId) ? '+' : ' ';
           const owners = t.owners.length ? `[${t.owners.join(',')}]` : '[-]';
           console.log(`${mark} ${t.tabId}\t${owners}\t${t.url}\t${t.title}`);
         }

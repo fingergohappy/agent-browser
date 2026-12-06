@@ -10,7 +10,7 @@ description: Control the shared persistent Chrome browser via the `agent-browser
 - **Topology**:
   - **Browser host (macOS / desktop, e.g. MacBook / Mac mini)**: Runs visible GUI Chrome + Playwright CDP daemon (exposing authenticated HTTP JSON-RPC on `127.0.0.1` + Tailscale IP) + native AppKit menu bar tray managed by `launchd` (auto-starts on login). Chrome CDP binds strictly to `127.0.0.1`.
   - **Headless Linux agents**: Run the thin `agent-browser` CLI only (zero background services), sending Bearer-authenticated HTTP JSON-RPC requests to the browser host over Tailscale. All agent CLI commands (`open`, `snapshot`, `click`, `screenshot`, `upload`, etc.) work identically and read/write files directly on Linux's local filesystem.
-- **Multi-agent tab isolation**: Sessions automatically default to your `TMUX_PANE` (prefixed with hostname in remote HTTP mode, or set `--session <name>` if multiple subagents share a pane). Each session binds to its own tab (`t1`, `t2`, ...).
+- **Multi-agent tab isolation (1-to-N ownership)**: Sessions automatically default to your `TMUX_PANE` (prefixed with hostname in remote HTTP mode, or set `--session <name>` if multiple subagents share a pane). Each session can own **multiple tabs** simultaneously (`new-tab` keeps previously opened tabs locked under your session so other agents cannot steal them), with one active default tab (`*`) and other owned tabs (`+`). Use `--tab <tabId>` for one-off commands on another tab or `select <tabId>` to switch your default tab.
 
 ## Standard workflow
 
@@ -36,9 +36,11 @@ description: Control the shared persistent Chrome browser via the `agent-browser
      ```bash
      agent-browser open https://example.com
      ```
-   - Or explicitly open a fresh tab:
+   - Or explicitly open additional tabs owned by your session (keeps prior tabs owned by you; use `--tab <tabId>` to target any of them without switching your default):
      ```bash
      agent-browser new-tab https://example.com
+     agent-browser tabs --mine
+     agent-browser --tab t1 snapshot
      ```
    - To inspect a page the user opened manually, list tabs and bind to it:
      ```bash
