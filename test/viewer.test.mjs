@@ -209,7 +209,7 @@ test('Remote Viewer end-to-end: auth, JPEG screencast, click, Chinese input, tab
         y: Math.round(txtBox.y + 15),
       })
     );
-    await new Promise((r) => setTimeout(r, 100));
+    await page1.waitForFunction(() => document.activeElement?.id === 'txt');
     ws.send(JSON.stringify({ type: 'insertText', text: '远程控制测试 OK' }));
     await page1.waitForFunction(() => document.getElementById('txt').value === '远程控制测试 OK');
 
